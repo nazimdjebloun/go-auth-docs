@@ -40,7 +40,7 @@ const features = [
   {
     icon: '⟳',
     title: 'Two-Token Sessions',
-    description: 'Session + refresh token rotation with idle timeout, grace window, and CSRF protection.',
+    description: 'Independent app/admin logins with session and refresh-token rotation, idle timeout, and a grace window.',
   },
   {
     icon: '⇄',
@@ -50,7 +50,7 @@ const features = [
   {
     icon: '⛊',
     title: 'Security by Default',
-    description: 'Origin checking, a double-submit CSRF token, and per-route rate limiting — all on by default, off only if you say so.',
+    description: 'Mandatory origin checking and signed double-submit CSRF, plus per-route rate limiting enabled by default.',
   },
   {
     icon: '▤',
@@ -127,7 +127,7 @@ export default function HomePage() {
             {' '}<code>New</code> never runs them. Production examples also need a configured
             {' '}<Link href="/docs/installation" className="underline underline-offset-4">mailer</Link> for email features.
           </p>
-          <Tabs items={['App', 'Provider', 'Session', 'Database', 'Security', 'Organizations']}>
+          <Tabs items={['App', 'Provider', 'Session', 'Browser', 'Database', 'Security', 'Organizations']}>
             <Tab>
               <DynamicCodeBlock lang="go" code={`// Required app, secret, origin, and production mailer configuration.
 cfg, err := goauth.NewConfig(
@@ -145,7 +145,8 @@ cfg, err := goauth.NewConfig(
     // from this one — source it from the environment.
     goauth.WithSecret(os.Getenv("AUTH_SECRET")),
 
-    goauth.WithSecurity(goauth.SecurityConfig{
+    goauth.WithBrowser(goauth.BrowserConfig{
+        APIURL: "https://api.myapp.com",
         AllowedOrigins: []string{"https://myapp.com"},
     }),
 
@@ -159,7 +160,7 @@ auth, err := goauth.New(cfg)`} />
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`cfg, err := goauth.NewConfig(
-    // ... WithApp, WithSecret and WithSecurity are required too
+    // ... WithApp, WithSecret and WithBrowser are required too
 
     // Plug in OAuth providers — interface is fully pluggable
     goauth.WithProvider(google.New(google.Config{
@@ -189,16 +190,36 @@ if err != nil {
     // the feature off.
     GraceWindow:   goauth.Duration(5 * time.Second),
     TouchDebounce: goauth.Duration(5 * time.Minute),
-}),
-goauth.WithCookie(goauth.CookieConfig{
-    Name:        "goauth_session",
-    RefreshName: "goauth_refresh",
-    Path:        "/",
-    SameSite:    http.SameSiteLaxMode,
-    // Secure is left unset: derived as true everywhere except an
-    // http:// BaseURL in EnvironmentDev. Override with
-    // goauth.SecureAlways() / goauth.SecureNever().
 }),`} />
+            </Tab>
+            <Tab>
+              <DynamicCodeBlock lang="go" code={`goauth.WithBrowser(goauth.BrowserConfig{
+    APIURL: "https://api.myapp.com",
+    AllowedOrigins: []string{
+        "https://myapp.com",
+        "https://admin.myapp.com",
+    },
+    Cookies: goauth.CookieConfig{
+        Name:               "goauth_session",
+        RefreshName:        "goauth_refresh",
+        ChallengeName:      "_2fa_challenge",
+        AdminName:          "goauth_admin_session",
+        AdminRefreshName:   "goauth_admin_refresh",
+        AdminChallengeName: "_goauth_admin_2fa_challenge",
+        Domain:             "", // host-only
+        Path:               "/",
+        SameSite:           http.SameSiteLaxMode,
+        Secure:             goauth.SecureAlways(),
+    },
+}),
+
+// The admin client sends X-GoAuth-Session: admin on every request;
+// the app omits it. Both call one API directly with independent logins.
+// Cookie fields can retain their defaults.
+//
+// HTTP development: use EnvironmentDev and an HTTP APIURL with Lax
+// cookies. Secure left unset derives false for that development API.
+// SameSite=None always requires Secure, including in development.`} />
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`// Option 1: Connection string (library manages the pool)
@@ -229,11 +250,6 @@ goauth.WithApp(goauth.AppConfig{
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`goauth.WithSecurity(goauth.SecurityConfig{
-    AllowedOrigins: []string{
-        "http://localhost:3000",
-        "https://myapp.com",
-    },
-    AllowMissingCSRFHeaders: false,
 
     PasswordPolicy: domain.PasswordPolicy{
         MinLength:        8,
@@ -242,14 +258,14 @@ goauth.WithApp(goauth.AppConfig{
         RequireSpecial:   false,
     },
 
-    // Origin checking and the double-submit CSRF token are both ON by
-    // default — a token config is created for you. Pass CSRFToken only to
-    // override its defaults, e.g. for a cross-site frontend:
-    CSRFToken: &middleware.CSRFTokenConfig{
-        CookieSameSite: http.SameSiteNoneMode,
-    },
+    AllowHTTPURLs: goauth.RequireHTTPSEmailLinks(),
 }),
 
+// Browser origins and cookies belong in WithBrowser. Signed double-submit
+// CSRF and origin validation are mandatory. Bootstrap /auth/csrf-token
+// JSON with credentials, echo X-CSRF-Token on writes, and consume token
+// replacements from response headers. All auth/CSRF cookies are HttpOnly.
+//
 // Fixed-window rate limiter, keyed on the matched route pattern plus
 // the client IP. The in-memory store is built for you and is bounded —
 // pass WithRateLimitStore for a shared one (Redis) across instances.

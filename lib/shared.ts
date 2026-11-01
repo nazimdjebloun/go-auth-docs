@@ -9,7 +9,7 @@ export const docsContentRoute = '/llms.mdx/docs';
 export const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'http://localhost:3000';
 
 export const siteDescription =
-  'A self-hosted authentication and session library for Go — email/password, OAuth, organizations, and an admin panel, with CSRF protection and rate limiting on by default.';
+  'A self-hosted authentication and session library for Go — email/password, OAuth, organizations, and independent app/admin sessions, with mandatory CSRF protection and per-route rate limiting.';
 
 export const gitConfig = {
   user: 'nazimdjebloun',
