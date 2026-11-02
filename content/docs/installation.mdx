@@ -6,11 +6,18 @@ icon: "Download"
 
 # Installation
 
+Start with [First working application](./guides/onboarding.mdx) for a runnable browser flow through signup, verification, 2FA, a protected request and logout. This page details prerequisites and integration choices.
+
 Optional application roles require the fresh canonical schema and explicit
 initialization before signups. Use `seed-admin --app-permissions` to create the
 first protected administrator, then configure `WithAppPermissions`. Initialization
 does not install any library permissions. See the
 [setup and permission guide](./guides/app-permissions.mdx#enable-and-initialize).
+
+Version 0.5.3 requires schema revision 3. Apply the matching migration catalog
+before starting the backend. Signup is closed by default: explicitly configure
+`WithRegistration` for public or invited account creation, and configure
+`WithAuthentication` separately for password/OAuth login.
 
 ## Prerequisites
 
@@ -89,7 +96,8 @@ Pass option functions to `NewConfig(opts ...Option)`. The table maps each option
 | `WithSession` | Session, refresh-token, and verification/reset-token lifetimes |
 | `WithTwoFactor` | Email two-factor settings |
 | `WithBrowser` | Public API origin, exact allowed frontend origins, cookies and transport |
-| `WithRegistration` | Which signup methods are available |
+| `WithAuthentication` | Allowed password/OAuth login and credential methods for all accounts |
+| `WithRegistration` | Explicit signup methods and global email-verification policy; signup is closed by default |
 | `WithOrganizations` | Multi-tenant organizations |
 | `WithAppPermissions` | Opt-in application roles and delegated library permissions |
 | `WithMaintenance` | Background cleanup of expired sessions and tokens |
@@ -105,6 +113,12 @@ Pass option functions to `NewConfig(opts ...Option)`. The table maps each option
 | `WithAudit` / `WithAuditSink` | Audit logging |
 
 ## Database setup
+
+`New` requires a reachable database with the matching completed auth migration
+history. It checks both before starting workers, including with a borrowed
+database or pool. Run migrations separately; construction does not create or
+upgrade tables. SMTP configuration is validated, but startup does not promise
+delivery to a remote mailbox.
 
 The published catalog and desired schema are embedded in the library. Apply
 pending auth migrations explicitly before starting the app:

@@ -123,11 +123,12 @@ export default function HomePage() {
         {/* Code Snippets */}
         <section className="max-w-4xl mx-auto px-6 pb-24 sm:pb-32">
           <p className="mb-6 text-sm text-gray-700 dark:text-white/60">
-            Run <Link href="/docs/migrations" className="underline underline-offset-4">auth migrations</Link> before starting the app;
-            {' '}<code>New</code> never runs them. Production examples also need a configured
+            Start with the <Link href="/docs/guides/onboarding" className="underline underline-offset-4">complete browser example</Link>.
+            {' '}Apply <Link href="/docs/migrations" className="underline underline-offset-4">auth migrations</Link> before starting the app;
+            {' '}<code>New</code> checks database readiness and never runs migrations. Production examples need a configured
             {' '}<Link href="/docs/installation" className="underline underline-offset-4">mailer</Link> for email features.
           </p>
-          <Tabs items={['App', 'Provider', 'Session', 'Browser', 'Database', 'Security', 'Organizations']}>
+          <Tabs items={['App', 'Authentication', 'Provider', 'Session', 'Browser', 'Database', 'Security', 'Organizations']}>
             <Tab>
               <DynamicCodeBlock lang="go" code={`// Required app, secret, origin, and production mailer configuration.
 cfg, err := goauth.NewConfig(
@@ -141,8 +142,8 @@ cfg, err := goauth.NewConfig(
         Environment: goauth.EnvironmentProd,
     }),
 
-    // 32+ bytes. Every other key the library needs is derived
-    // from this one — source it from the environment.
+    // Keep a persistent secret of at least 32 random bytes.
+    // CSRF, OAuth, and email-code keys are derived from it.
     goauth.WithSecret(os.Getenv("AUTH_SECRET")),
 
     goauth.WithBrowser(goauth.BrowserConfig{
@@ -156,11 +157,52 @@ if err != nil {
     log.Fatal(err)
 }
 
-auth, err := goauth.New(cfg)`} />
+auth, err := goauth.New(cfg)
+if err != nil {
+    log.Fatal(err)
+}
+// Call auth.Close after your HTTP server shuts down.
+// Signup stays closed until WithRegistration explicitly opens it.`} />
+            </Tab>
+            <Tab>
+              <DynamicCodeBlock lang="go" code={`// Login methods and new-account methods are independent.
+goauth.WithAuthentication(goauth.AuthenticationConfig{
+    EmailPassword: true,
+    OAuth:         false,
+}),
+
+// This example explicitly opens public password signup.
+// Keep AllowPublic false for a closed installation.
+goauth.WithRegistration(goauth.RegistrationConfig{
+    AllowPublic:              true,
+    EmailPassword:            true,
+    OAuth:                    false,
+    InviteSignup:             false,
+    RequireEmailVerification: true,
+}),
+
+goauth.WithTwoFactor(goauth.TwoFactorConfig{
+    RequireEmail2FA: true,
+}),
+
+// Configure a mailer for verification and 2FA.
+// InviteSignup controls new-account invites; organization invites
+// are independent. Verification also restricts existing unverified sessions.`} />
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`cfg, err := goauth.NewConfig(
-    // ... WithApp, WithSecret and WithBrowser are required too
+    // ... WithApp, WithSecret, WithBrowser and a mailer are required too
+
+    goauth.WithAuthentication(goauth.AuthenticationConfig{
+        EmailPassword: true,
+        OAuth:         true,
+    }),
+    goauth.WithRegistration(goauth.RegistrationConfig{
+        AllowPublic:              true,
+        EmailPassword:            true,
+        OAuth:                    true,
+        RequireEmailVerification: true,
+    }),
 
     // Plug in OAuth providers — interface is fully pluggable
     goauth.WithProvider(google.New(google.Config{
@@ -226,6 +268,7 @@ if err != nil {
 goauth.WithApp(goauth.AppConfig{
     Name:    "MyApp",
     BaseURL: "http://localhost:3000",
+    Environment: goauth.EnvironmentDev,
     Database: goauth.DatabaseConfig{
         URL:    "postgres://user:pass@localhost:5432/goauth?sslmode=disable",
         Driver: goauth.DriverPostgres,
@@ -253,6 +296,8 @@ goauth.WithApp(goauth.AppConfig{
 
     PasswordPolicy: domain.PasswordPolicy{
         MinLength:        8,
+        MaxLength:        128,
+        RequireLetter:    true,
         RequireUppercase: false,
         RequireDigit:     true,
         RequireSpecial:   false,
@@ -261,6 +306,10 @@ goauth.WithApp(goauth.AppConfig{
     AllowHTTPURLs: goauth.RequireHTTPSEmailLinks(),
 }),
 
+// Lengths count Unicode code points. Explicit rule flags are literal.
+// The selected algorithm separately limits the actual hashing input.
+// PasswordPolicy{MinLength: 12} is a length-only policy.
+//
 // Browser origins and cookies belong in WithBrowser. Signed double-submit
 // CSRF and origin validation are mandatory. Bootstrap /auth/csrf-token
 // JSON with credentials, echo X-CSRF-Token on writes, and consume token
@@ -284,17 +333,8 @@ goauth.WithRateLimit(ratelimit.Config{
     InviteTTL:      7 * 24 * time.Hour,
 }),
 
-// WithRegistration replaces every flag, not just the ones you set —
-// list every method you want enabled alongside EnableInvite.
-goauth.WithRegistration(goauth.RegistrationConfig{
-    EnableEmailPassword: true,
-    EnableOAuth:         true,
-    AllowPublic:         true,
-    EnableInvite:        true,
-    InviteTTL:           7 * 24 * time.Hour,
-}),
-
-// Invites and required verification both need a way to send mail.
+// Organization invites are independent of WithRegistration.InviteSignup
+// and can be used while public account registration is closed.
 goauth.WithMailer(myMailer),`} />
             </Tab>
           </Tabs>

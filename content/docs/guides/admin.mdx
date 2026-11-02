@@ -96,7 +96,7 @@ Same request shape as [Login](./authentication.mdx#login), but only succeeds for
 ```json
 {
   "user": { "...": "role: admin" },
-  "requiresTwoFactor": true,
+  "step": "two_factor",
   "codeSent": true,
   "challengeId": "c4a1...",
   "expiresAt": "2026-08-09T12:05:00Z",
@@ -106,7 +106,7 @@ Same request shape as [Login](./authentication.mdx#login), but only succeeds for
 
 No session/refresh cookie is set on the challenge response — only the 2FA binding cookie. Complete the login with `POST /auth/2fa/verify` (`{challengeId, code}`) using the code emailed to the admin; that call is what actually sets `goauth_admin_session`/`goauth_admin_refresh`. See [Two-factor authentication](./authentication.mdx#two-factor-authentication) for the full request/response shape.
 
-If `DisableAdminTwoFactor` is true and neither global nor per-user 2FA is required, login instead returns the ordinary login result with `user` and sets the session/refresh cookies immediately. Always branch on `requiresTwoFactor` rather than assuming a challenge.
+If `DisableAdminTwoFactor` is true and neither global nor per-user 2FA is required, login instead returns the ordinary login result with `user` and sets the session/refresh cookies immediately. Always branch on `step: "two_factor"` rather than assuming a challenge.
 
 **Errors**
 
@@ -184,7 +184,7 @@ if result.RequiresTwoFactor {
 
 ```ts
 const result = await apiRequest("POST", "/auth/admin/login", { email, password });
-if (result.requiresTwoFactor) {
+if (result.step === "two_factor") {
   setChallengeId(result.challengeId); // show the code screen
 } else {
   setAdminUser(result.user); // session cookies are already set
@@ -368,7 +368,7 @@ const detail = await apiRequest("GET", `/admin/users/${userId}`);
 
 ### Create a user — `POST /admin/users`
 
-Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login.
+Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login. Password authentication must be enabled; otherwise this password-based account-creation operation returns `405 method_disabled`.
 
 **Request body**
 
@@ -1240,9 +1240,9 @@ await apiRequest("PATCH", "/admin/orgs/org-123/members/b3f1.../role", { role: "o
 
 ---
 
-## Platform invites — requires `EnableInvite`
+## Platform invites — requires `InviteSignup`
 
-Admin-issued, invite-only signup: an admin creates an invite for an email address, and the recipient completes registration with it via `POST /auth/invite/register` — covered in [Authentication → Register via invite](./authentication.mdx#register-via-invite--requires-enableinvite-true). This is a different feature from organization invites — see [Organizations → Invites](./organizations.mdx#invites) for those. These routes only exist when `RegistrationConfig.EnableInvite: true`; otherwise they 404.
+Admin-issued, invite-only signup: an admin creates an invite for an email address, and the recipient completes registration with it via `POST /auth/invite/register` — covered in [Authentication → Register via invite](./authentication.mdx#register-via-invite--requires-invitesignup-true). This is a different feature from organization invites — see [Organizations → Invites](./organizations.mdx#invites) for those. These routes only exist when `RegistrationConfig.InviteSignup: true`; otherwise they 404.
 
 An invite's `status` is one of `pending`, `accepted`, `revoked`, or `expired`. Admin listings derive `expired` from a pending row's `expiresAt`; token reads report expiry without writing an old snapshot back to the database.
 
@@ -1271,7 +1271,7 @@ The raw invite code is emailed directly to `email` — it's never included in th
 
 | Code | Status | Cause |
 |---|---|---|
-| `method_disabled` | 405 | `EnableInvite` is `false` |
+| `method_disabled` | 405 | `InviteSignup` is `false` |
 | `invalid_json` | 400 | Malformed body or invalid email |
 | `email_failed` | 500 | No mailer configured, or send failure |
 

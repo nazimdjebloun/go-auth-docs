@@ -8,6 +8,16 @@ icon: "Plug"
 
 The public `Auth.Services()` interfaces are the contract for custom transports and application code. Import `github.com/nazimdjebloun/go-auth/api` for operation inputs. Mounted HTTP routes call those same operations and add cookie handling, authentication middleware, CSRF checks, and rate limiting.
 
+## Application HTTP routes
+
+Use `Auth.Protect("POST /widgets/{id}", handler)` for the complete browser
+protection chain on your own endpoints. Add role, app-permission or organization
+wrappers inside it so they run after authentication. Patterns use ServeMux
+syntax for routing, rate selection and exemptions. Put `Auth.CORS` around a
+method-selecting router so preflights run before dispatch. See
+[Protect application routes](./application-routes.mdx) for a full example,
+failure behavior and third-party router integration.
+
 ## Migrating Go callers
 
 Service operations with multiple values after `context.Context` now take one named input. This is a breaking Go API change before v1; return values and HTTP request bodies are unchanged. Single-value operations, such as `Session.Validate(ctx, token)` and `OAuth.Initiate(ctx, provider)`, keep their direct argument.
@@ -72,9 +82,17 @@ Go operations return ordinary errors. Use `errors.Is` for a sentinel and `errors
 
 The built-in HTTP handlers and middleware use `{"error": code, "message": message}` with `Content-Type: application/json`. CSRF rejection bodies now use this envelope too, replacing their former plain-text bodies. Match the code rather than parsing the message. OAuth callback failures remain browser redirects with an `error` query parameter. Router-generated errors and your own handlers are outside this contract. See [Error Handling](../error-handling.mdx) for codes and statuses.
 
+## Frontend authentication outcomes
+
+Successful HTTP authentication flows return one `step` instead of `requires*`
+booleans. OAuth callbacks use the same names in query parameters. See
+[Authentication outcomes](./authentication-outcomes.mdx) for the decision table,
+response fields and email-verification continuation behavior. Go service result
+fields and the HTTP error envelope are unchanged.
+
 ## Authentication policy
 
-Named inputs do not change authentication requirements. With app permissions disabled, non-admin OAuth continues to trust provider authentication without applying local password-login 2FA. Admin OAuth still applies local 2FA by default. The [policy matrix](../security.mdx#authentication-policy-matrix) specifies verification and second-factor behavior for each path.
+Password and OAuth login apply the same global and per-account email-2FA requirements. Admin OAuth also applies the admin default. Authentication and signup methods are independently selected with `WithAuthentication` and `WithRegistration`. The [policy matrix](../security.mdx#authentication-policy-matrix) specifies verification and second-factor behavior for each path.
 
 ## Optional application authorization
 
@@ -113,8 +131,9 @@ Auth owns its fixed tables and the `goauth_migrations` journal. Run the matching
 `goauth migrate` independently of application/ORM migrations, before starting
 services and workers. Keep app fields in extension tables with foreign keys;
 do not include auth SQL in application desired schemas or copied host migrations.
-`DatabaseConfig.CheckSchema` enables a compatibility check at startup; it never
-executes DDL. See [Migrations](../migrations.mdx) for adoption and recovery.
+`New` checks database connectivity and recorded migration compatibility before
+starting workers, including for borrowed handles. It never executes DDL. See
+[Migrations](../migrations.mdx) for adoption and recovery.
 
 ## Startup and shutdown
 
@@ -150,3 +169,19 @@ For direct browser access to custom API routes, register each path's OPTIONS han
 Update admin clients to send `X-GoAuth-Session: admin` on every request, including bootstrap and 2FA follow-ups. Admin login always issues the admin context's credential cookies. Old shared admin cookies are not reused as admin credentials; sign in again. App cookie names remain unchanged. Optional `Cookies.AdminName`, `AdminRefreshName`, and `AdminChallengeName` customize the independent admin names; transport policy remains common to both contexts. The bundled panel handles selection automatically, with `VITE_API_URL` pointing directly at the backend.
 
 Old CSRF tokens are incompatible and safe bootstrap requests replace them. No database schema migration is needed. Review HTTPS/HTTP development settings and direct API deployment using [Deployment](./deployment.mdx).
+
+## Session access checks and verification-only identity lookup
+
+Use `Auth.GetSession` or `Auth.CheckSession` when authorizing ordinary
+programmatic access. They apply the current email-verification requirement as
+well as session liveness and account status. `GetSession` returns
+`email_not_verified` and `CheckSession` returns false for a restricted account.
+`Auth.RequireAuth` applies the same verification requirement to custom protected
+HTTP routes.
+
+The low-level `Services().Session.ValidateWithUser` checks session identity and
+liveness without imposing email verification. It remains available to build
+verification, minimal-status and logout flows. Its successful return is not
+permission to bypass verification for ordinary protected operations. The
+built-in `/auth/me` exposes only minimal verification status while restricted;
+`/auth/refresh` rotates cookies but similarly omits the session body.

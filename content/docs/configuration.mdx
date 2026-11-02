@@ -69,7 +69,6 @@ goauth.WithApp(goauth.AppConfig{
         // DB:   preOpenedSQLDB,          // one of URL / DB / Pool: pre-opened *sql.DB, alternative to URL
         // Pool: preOpenedPgxPool,         // one of URL / DB / Pool: PostgreSQL only, alternative to URL
         Driver: goauth.DriverPostgres, // required: DriverPostgres | DriverSQLite | DriverMySQL
-        CheckSchema: true, // optional, default false; checks recorded compatibility before workers start
 
         // Optional pool settings: apply only to URL-created connections.
         // Borrowed DB / Pool keep the caller's settings. Values below use defaults.
@@ -99,7 +98,6 @@ goauth.WithApp(goauth.AppConfig{
 | `DB` | `*sql.DB` | One of `URL` / `DB` / `Pool` | Pre-opened; the library borrows it and never closes it. |
 | `Pool` | `*pgxpool.Pool` | One of `URL` / `DB` / `Pool` | PostgreSQL only. Pre-opened; borrowed, not closed. |
 | `Driver` | `Driver` | Required | One of `DriverPostgres`, `DriverSQLite`, `DriverMySQL`. |
-| `CheckSchema` | `bool` | Optional | Default `false`. Rejects missing, dirty, unknown, checksum-mismatched or incompatible migration history before services/workers start. Uses the shared 10-second startup database timeout; executes no migrations and does not detect live schema drift. |
 | `MaxOpenConns` | `int` | Optional | URL-created databases only. Zero selects 25 for PostgreSQL/MySQL or 1 for SQLite. Negative values are rejected. |
 | `MaxIdleConns` | `*int` | Optional | URL-created databases only. Nil selects `min(2, MaxOpenConns)` after defaults; pointer to zero disables idle retention. Must be between zero and the resolved open limit. |
 | `ConnMaxLifetime` | `time.Duration` | Optional | URL-created databases only. Zero disables lifetime recycling; negative values are rejected. |
@@ -111,6 +109,8 @@ Borrowed `DB` and `Pool` retain the caller's connection settings and remain open
 
 SQLite defaults keep one idle connection with no lifetime recycling, preserving an in-memory database between operations. For private `:memory:` databases, keep one open connection, retain it idle, and leave lifetime limits disabled. Increasing connections creates independent private databases; zero idle retention or connection recycling can destroy the database. Use a file-backed database for durable data. Constructor failures release library-owned SQL handles; successful instances release them on `Auth.Close()`.
 
+
+`New` checks connectivity and recorded migration compatibility for every database source before services or workers start, within a shared ten-second startup timeout. Missing, dirty, unknown, checksum-mismatched or incompatible history rejects construction. Borrowed handles remain caller-owned on failure. The former `DatabaseConfig.CheckSchema` field is removed; this check is always enabled.
 
 Run [auth migrations](./migrations.mdx) explicitly with deployment credentials. `New` never executes migration DDL; use `VerifySchema` during deployment for structural verification.
 
@@ -257,6 +257,8 @@ Password policy, email-link transport policy, and the OTP pepper rotation timest
 goauth.WithSecurity(goauth.SecurityConfig{
     PasswordPolicy: domain.PasswordPolicy{
         MinLength:        12,
+        MaxLength:        128,
+        RequireLetter:    true,
         RequireUppercase: true,
         RequireDigit:     true,
         RequireSpecial:   false,
@@ -266,7 +268,11 @@ goauth.WithSecurity(goauth.SecurityConfig{
 })
 ```
 
-The default password policy is `MinLength: 8, RequireDigit: true`. Supplying a policy replaces the struct, so repeat every requirement you want to retain. A zero minimum falls back to eight UTF-8 bytes in validation; the 72-byte maximum always applies. `AllowHTTPURLs` defaults to true in development and false elsewhere and governs rendered email links only. `PepperRotatedAt` defaults to zero; see [secret rotation](./security.mdx#secret-rotation-and-the-otp-pepper-timestamp).
+An entirely zero password policy selects 8..128 Unicode code points with a letter and a digit. A nonzero policy preserves every boolean literally; for example, `PasswordPolicy{MinLength: 12}` is length-only, with no implicit letter or digit rule. Zero lengths resolve to 8 and 128. Negative lengths, inverted ranges and maxima too short for the required character classes fail configuration validation.
+
+The selected hasher may impose an additional byte bound. Unpeppered bcrypt accepts at most 72 input bytes and reports excess as `weak_password`; Argon2id has no bcrypt-derived bound. With password peppering, that algorithm bound applies to the derived 44-byte representation, not the raw password. A minimum that cannot fit a known unpeppered hasher limit fails startup. Custom hashers can declare their bound with `port.PasswordInputLimiter`; the construction probe stays within that bound. Typed-nil hashers and negative bounds are rejected. These checks govern new password writes, not verification of existing credentials.
+
+`AllowHTTPURLs` defaults to true in development and false elsewhere and governs rendered email links only. `PepperRotatedAt` defaults to zero; see [secret rotation](./security.mdx#secret-rotation-and-the-otp-pepper-timestamp).
 
 ## `WithPasswordHasher` / `WithBcryptCost`: Optional
 
@@ -319,8 +325,8 @@ goauth.WithTwoFactor(goauth.TwoFactorConfig{
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `RequireEmail2FA` | `bool` | `false` | Makes email 2FA mandatory for password login, registration, and invite registration. |
-| `DefaultEnabled` | `bool` | `false` | Seeds `User.TwoFactorEnabled` at registration; users may still opt out. |
+| `RequireEmail2FA` | `bool` | `false` | Makes email 2FA mandatory for password and OAuth authentication, including signup completion where email verification does not take precedence. |
+| `DefaultEnabled` | `bool` | `false` | Seeds `User.TwoFactorEnabled` for new password, invitation, and OAuth accounts; users may still opt out. Does not update existing accounts. |
 | `CodeTTL` | `time.Duration` | `5m` | Lifetime of a 2FA login code. |
 | `DisableAdminTwoFactor` | `bool` | `false` | Opts out of mandatory admin-account 2FA across password/OAuth login and admin HTTP access. Global/per-user requirements still apply. |
 
@@ -332,7 +338,6 @@ also require session assurance for their library administrative actions.
 **Expected errors**
 
 - `two_factor: code_ttl must be positive`: only reachable via an explicit negative value; an omitted one defaults to `5m`.
-- `two_factor: RequireEmail2FA has no effect when EnableEmailPassword is disabled — every gated path is a password path`: mandatory 2FA was turned on with no password registration to gate.
 
 ## `WithSession`: Optional
 
@@ -377,43 +382,105 @@ goauth.WithSession(goauth.SessionConfig{
 
 
 
-## `WithRegistration`: Optional, replaces wholesale
+## `WithAuthentication`: Optional, replaces wholesale
 
-Which signup methods are available. Login is always available regardless of these flags: they only govern registration.
+Select which methods can authenticate existing and new accounts. Omit this
+section for email/password authentication only. Supplying it selects both
+booleans exactly as written; there are no pointer booleans or `goauth.Bool` helpers.
 
 ```go
-goauth.WithRegistration(goauth.RegistrationConfig{
-    EnableEmailPassword:      true,                  // optional, default true
-    EnableOAuth:              true,                  // optional, default true
-    EnableInvite:             false,                 // optional, default false
-    AllowPublic:              true,                  // optional, default true
-    RequireEmailVerification: false,                 // optional, default false
-    InviteTTL:                7 * 24 * time.Hour,    // optional, default 7d
-    VerificationCodeTTL:      15 * time.Minute,      // optional, default 15m
-    VerificationResendInterval: 60 * time.Second, // optional, default 60s (negative = no minimum)
+goauth.WithAuthentication(goauth.AuthenticationConfig{
+    EmailPassword: true,  // default when the section is omitted
+    OAuth:         false, // default
 })
 ```
 
-| Field | Type | Required | Default | Notes |
-|---|---|---|---|---|
-| `EnableEmailPassword` | `bool` | Optional | `true` | |
-| `EnableOAuth` | `bool` | Optional | `true` | Allows OAuth to create a new account, not just link one. |
-| `EnableInvite` | `bool` | Optional | `false` | A mailer is required regardless (see below). |
-| `AllowPublic` | `bool` | Optional | `true` | Public (non-invite) registration is reachable at all. |
-| `RequireEmailVerification` | `bool` | Optional | `false` | A mailer is required regardless (see below). |
-| `InviteTTL` | `time.Duration` | Optional | `7d` | |
-| `VerificationCodeTTL` | `time.Duration` | Optional | `15m` | |
-| `VerificationResendInterval` | `time.Duration` | Optional | `60s` | Minimum time between verification email resends (the mail-bombing guard). Throttled resends return `200` with `codeSent: false` rather than an error. Set a negative value to opt out back to no minimum. |
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `EmailPassword` | `bool` | `true` | Allows password login, including admin login, password setup/change/reset, and password-based administrative account creation. |
+| `OAuth` | `bool` | `false` | Allows login and account linking through configured providers. Requires at least one `WithProvider`. |
 
-A `bool` has no "unset" state: an omitted `false` looks identical to a deliberate one. Because of that, calling `WithRegistration` at all replaces every flag wholesale rather than merging into the defaults. List every method you want enabled, since anything you do not mention becomes `false`. The two TTL fields and `VerificationResendInterval` are the exception: they keep their defaults when left at zero even if you do call `WithRegistration`.
+Disabling a method retains accounts and credentials. It does not revoke existing
+sessions. Completion checks use the current policy: outstanding password reset
+or setup tokens cannot complete with password authentication disabled, and an
+OAuth callback cannot complete with OAuth authentication disabled.
 
-**Expected errors**
+Both methods disabled is invalid. A signup method also needs its corresponding
+authentication method. Registering a provider does not enable OAuth by itself.
 
-- `email: Mailer or Email config required — enabled features need it: <reasons>`: the `<reasons>` list names exactly which of `EnableInvite`, `RequireEmailVerification`, `RequireEmail2FA`, `DefaultEnabled`, or AdminLogin two-factor is still requiring one. Call `WithMailer`/`WithEmail`, or turn off every reason listed (`TwoFactorConfig.DisableAdminTwoFactor` for the last one). See [`WithMailer` / `WithEmail` / `WithTemplates`](#withmailer--withemail--withtemplates-required-unless-every-email-feature-is-off) below for the `EnvironmentDev` exception.
-- `registration: invite_ttl must be positive`: only reachable via an explicit negative value; an omitted one defaults to `7d`.
-- `registration: verification_code_ttl must be positive`: same, defaults to `15m`.
-- `registration: RequireEmailVerification has no effect when both EnableEmailPassword and EnableOAuth are disabled`.
-- `registration: AllowPublic is true but no registration method is enabled`: `AllowPublic` is true but `EnableEmailPassword`, `EnableOAuth`, and `EnableInvite` are all false.
+## `WithRegistration`: Optional, replaces wholesale
+
+Select how new accounts can be created. Registration is closed by default.
+Authentication for existing accounts is controlled separately by
+`WithAuthentication`; the email-verification requirement also applies to
+existing unverified accounts and sessions.
+
+```go
+goauth.WithRegistration(goauth.RegistrationConfig{
+    AllowPublic:              false,
+    EmailPassword:            false,
+    OAuth:                    false,
+    InviteSignup:             false,
+    RequireEmailVerification: false,
+
+    InviteTTL:                  7 * 24 * time.Hour,
+    VerificationCodeTTL:        15 * time.Minute,
+    VerificationResendInterval: time.Minute,
+})
+```
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `AllowPublic` | `bool` | `false` | Opens signup without an account invitation. |
+| `EmailPassword` | `bool` | `false` | Allows password account creation through public signup or signup invitations. |
+| `OAuth` | `bool` | `false` | Allows provider account creation through public signup or signup invitations. |
+| `InviteSignup` | `bool` | `false` | Enables account-creation invitations. Organization membership invitations remain independent. Requires email delivery. |
+| `RequireEmailVerification` | `bool` | `false` | Requires verified email before login or protected access, including existing sessions. Requires email delivery. |
+| `InviteTTL` | `time.Duration` | `7d` | Account invitation lifetime. |
+| `VerificationCodeTTL` | `time.Duration` | `15m` | Email verification code lifetime. |
+| `VerificationResendInterval` | `time.Duration` | `60s` | Minimum resend interval. A throttled resend returns `codeSent: false`. Negative disables the minimum. |
+
+Each supplied boolean is literal. Omitted booleans are false; durations left at
+zero use their documented defaults. Public or invitation signup requires at
+least one signup method, and that method must be enabled for authentication.
+Closing signup does not prevent an already-created account from finishing
+email verification.
+
+For existing password accounts with OAuth-only public signup, enable both
+methods in `WithAuthentication`, then set registration `AllowPublic: true`,
+`OAuth: true`, and `EmailPassword: false`. Configure a provider explicitly.
+For strict OAuth-only access, disable authentication `EmailPassword` too.
+
+### Email verification for existing sessions
+
+Enabling `RequireEmailVerification` affects every unverified account, regardless
+of when it was created. An existing session is retained but protected requests
+return `403 {"error":"email_not_verified","message":"Please verify your email first"}`.
+`GET /auth/me` instead returns only `id`, `email`, `isVerified: false`, and
+`step: "verify_email"`. Use that response to show the signup verification
+screen before rendering protected content. Verification, resend and logout
+remain available. Refresh does not grant access around the verification check.
+`POST /auth/refresh` still rotates cookies but returns only
+`step: "verify_email"` and the email while verification is pending; no
+session object is included. After verification, the retained session can access
+protected routes again.
+Disabling the requirement removes the restriction for all accounts without
+erasing their stored verification status. Already-verified users are not asked
+to verify again. Page loads do not automatically send another email.
+
+**Expected startup errors**
+
+- `authentication: enable EmailPassword or OAuth`.
+- `authentication: OAuth requires at least one WithProvider`.
+- `registration: EmailPassword requires authentication.EmailPassword`.
+- `registration: OAuth requires authentication.OAuth`.
+- Public or invitation signup without any registration method.
+- `registration: invite_ttl must be positive` and
+  `registration: verification_code_ttl must be positive` for negative values.
+- `email: Mailer or Email config required — enabled features need it: <reasons>`.
+  The reasons identify `InviteSignup`, `RequireEmailVerification`,
+  `RequireEmail2FA`, `DefaultEnabled`, or default admin two-factor policy.
+  Development supplies the log mailer when no mailer or SMTP is configured.
 
 ## `WithOrganizations`: Optional
 
@@ -440,7 +507,7 @@ goauth.WithOrganizations(goauth.OrganizationConfig{
 
 ## `WithMailer` / `WithEmail` / `WithTemplates`: required unless every email feature is off
 
-A mailer is required whenever some configured feature actually sends email: `EnableInvite`, `RequireEmailVerification`, `TwoFactorConfig.RequireEmail2FA`, `TwoFactorConfig.DefaultEnabled`, or mandatory admin-account two-factor authentication (on by default; see [Admin login](./guides/admin.mdx#admin-login) and [Security](./security.mdx#two-factor-authentication)). Set `TwoFactorConfig.DisableAdminTwoFactor` to drop the last one; with all five off, an API-only deployment needs no mailer at all. `NewConfig`'s validation error names exactly which enabled feature is still requiring one.
+A mailer is required whenever some configured feature actually sends email: `InviteSignup`, `RequireEmailVerification`, `TwoFactorConfig.RequireEmail2FA`, `TwoFactorConfig.DefaultEnabled`, or mandatory admin-account two-factor authentication (on by default; see [Admin login](./guides/admin.mdx#admin-login) and [Security](./security.mdx#two-factor-authentication)). Set `TwoFactorConfig.DisableAdminTwoFactor` to drop the last one; with all five off, an API-only deployment needs no mailer at all. `NewConfig`'s validation error names exactly which enabled feature is still requiring one.
 
 **Exception: `EnvironmentDev`.** If neither `WithMailer` nor `WithEmail` is set and `Environment` is `EnvironmentDev`, `NewConfig` automatically defaults to a log-only mailer (`mailer.Log`) instead of erroring. Emails are logged (`slog`) rather than delivered, so local development works with zero mailer setup. This default only fills in when *nothing* was configured; an explicit `WithMailer`/`WithEmail` call is never overridden. Outside `EnvironmentDev`, no default is applied: a still-unconfigured mailer is a validation error.
 
@@ -604,7 +671,7 @@ goauth.WithRateLimit(ratelimit.Config{
         "POST /auth/login": {Requests: 10, Window: time.Minute},
     },
     Store:           nil,                        // optional, default: a bounded in-memory store
-    DisabledPaths:   nil,                        // optional, default none
+    DisabledRoutes:  nil,                        // optional, default none
     TrustedIPs:      []string{"10.0.0.0/8"},     // optional, default none (required if IPAddressHeader is set)
     IPv6Subnet:      64,                         // optional, default 64
     IPAddressHeader: "CF-Connecting-IP",         // optional, default "" (trusts RemoteAddr only)
@@ -635,7 +702,7 @@ goauth.WithRateLimitRoute("POST /auth/login", ratelimit.Rate{
 | `Default` | `ratelimit.Rate` | Optional | `60 requests / minute` | Fallback for any route not in `Routes`. |
 | `Routes` | `map[string]ratelimit.Rate` | Optional | a built-in table covering login, register, password reset, verification, invites, etc. | Keyed by `"METHOD /path"`. A `Rate{Requests: 0}` entry disables limiting for that one route. |
 | `Store` | `ratelimit.Store` | Optional | a bounded in-memory store | Left `nil`, each successful `New` creates its own store when rate limiting is enabled; `Auth.Close()` stops it. `NewConfig` creates no store or background work. Supply one to share a distributed store (Redis, etc.) across instances. A supplied store is yours to close. |
-| `DisabledPaths` | `[]string` | Optional | none | |
+| `DisabledRoutes` | `[]string` | Optional | none | ServeMux patterns exempt from rate counting; replaces `DisabledPaths`. |
 | `TrustedIPs` | `[]string` | Optional | none | IPs/CIDRs. Required if `IPAddressHeader` is set. |
 | `IPv6Subnet` | `int` | Optional | `64` | Subnet prefix length used to bucket IPv6 clients. Must be 1–128. |
 | `IPAddressHeader` | `string` | Optional | `""` (trusts `RemoteAddr` only) | The header is only honored from a peer in `TrustedIPs`; otherwise it is ignored, since an untrusted client could spoof it to pick its own rate-limit key. |
@@ -652,6 +719,8 @@ goauth.WithRateLimitRoute("POST /auth/login", ratelimit.Rate{
 - `rate_limit: ipv6_subnet must be between 1 and 128, got N`.
 - `rate_limit: trusted_ips contains invalid IP/CIDR "..."`.
 - `rate_limit: ip_address_header is set but trusted_ips is empty - client-supplied header can be spoofed to bypass rate limiting`: call `WithTrustedIPs` alongside `WithIPAddressHeader`.
+
+Route keys and exemptions use Go ServeMux patterns: `POST /widgets/{id}`, `GET /files/{rest...}`, and methodless paths for all methods. Invalid or ambiguous patterns fail configuration validation. Replace old `*` globs with named parameters and rename `DisabledPaths` to `DisabledRoutes`. See [rate matching](./guides/rate-limiting.mdx#how-a-request-is-matched-to-a-limit).
 
 ## `WithMaintenance`: Optional, on by default
 
@@ -688,7 +757,9 @@ grace must not be negative`, or `maintenance timeout must not be negative`.
 
 ## `WithProvider`: Optional
 
-Registers an OAuth provider. Call it once per provider; OAuth routes are mounted only when at least one is registered.
+Registers an OAuth provider. Call it once per provider and enable
+`AuthenticationConfig.OAuth` explicitly. Registration `OAuth` independently
+controls whether the provider may create new accounts.
 
 ```go
 goauth.WithProvider(github.New(github.Config{
@@ -759,7 +830,6 @@ goauth.WithAuditSink(myOtherSink) // optional: adds one more sink at a time
 | `OutboxMaxAge` | `time.Duration` | Optional | `7d` | |
 | `DeadLetterTTL` | `time.Duration` | Optional | `7d` | |
 | `OutboxMaxRows` | `int` | Optional | `100000` | |
-| `QueueSize` | `int` | Optional | (removed — ignored) | The in-memory queue is gone; `audit_outbox` is the queue. |
 | `Sinks` | `[]audit.EventSink` | Optional | none | Additional destinations: Kafka, NATS, a webhook. Each external sink must also implement `audit.BatchDeliveryTimeBounder`. |
 
 `WithAuditSink` appends one sink at a time and only takes effect when audit logging is enabled via `WithAudit`. Calling `WithAudit` more than once does not duplicate previously-added sinks. They are merged once, not accumulated per call.
