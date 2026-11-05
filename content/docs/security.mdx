@@ -12,15 +12,38 @@ go-auth provides authentication controls; you remain responsible for deployment,
 
 ### Defaults and policy
 
-Passwords use **bcrypt** from `golang.org/x/crypto/bcrypt` at cost 12 by default. They are never stored or logged in plaintext. `WithBcryptCost` changes the work factor; `WithPasswordHasher` selects the implementation used for new password hashes.
+Passwords use **bcrypt** from `golang.org/x/crypto/bcrypt` at cost 12 by default. They are never stored or logged in plaintext. `WithPasswordHashing`'s `BcryptCost` changes the work factor; its optional `Hasher` selects the implementation used for new password hashes and takes precedence over `BcryptCost`.
 
 `PasswordPolicy` (`MinLength`, `MaxLength`, `RequireLetter`, `RequireUppercase`, `RequireDigit`, `RequireSpecial`) runs during registration and password changes. An entirely zero policy selects 8..128 Unicode code points with a letter and digit. A nonzero policy uses all composition flags literally; `PasswordPolicy{MinLength: 12}` requires length only. Zero lengths resolve to 8 and 128. Invalid length/rule combinations fail configuration validation. Passwords must be valid UTF-8; they are not Unicode-normalized or trimmed before hashing.
 
 ### Argon2id
 
-Argon2id is available as the built-in `hasher/argon2id` package but is not the default, preserving bcrypt compatibility and zero-configuration behavior. Select it with `WithPasswordHasher(argon2id.New(argon2id.DefaultOptions()))`. Its standard PHC string embeds version, memory, iteration, parallelism, salt, and key data, so verification uses each stored row's own parameters and the registry can dispatch on `$argon2id$` without another interface method.
+Argon2id is available as the built-in `hasher/argon2id` package but is not the default, preserving bcrypt compatibility and zero-configuration behavior. Select it with `WithPasswordHashing(PasswordHashingConfig{Hasher: argon2id.New(argon2id.DefaultOptions())})`. Its standard PHC string embeds version, memory, iteration, parallelism, salt, and key data, so verification uses each stored row's own parameters and the registry can dispatch on `$argon2id$` without another interface method.
 
 Argon2id's `Memory` is a real KiB allocation for every concurrent hash or comparison. More memory raises attacker cost and login-server capacity needs. `DefaultOptions` implements [RFC 9106 section 4's memory-constrained recommendation](https://www.rfc-editor.org/rfc/rfc9106.html#section-4): 64 MiB, 3 iterations, parallelism 4, a 16-byte salt, and a 32-byte tag. Benchmark the intended concurrency; the [Go Argon2 documentation](https://pkg.go.dev/golang.org/x/crypto/argon2) explains the parameter trade-offs.
+
+### Password-work capacity
+
+Password hashing and verification share a limiter that allows four active
+operations per `Auth` by default. `PasswordHashingConfig.Concurrency` changes the cap;
+`PasswordHashingConfig.WorkLimiter` shares capacity across instances in one process.
+This applies to bcrypt, Argon2id, custom hashers, legacy verification, real-KDF
+dummy checks and startup probes. HTTP and direct service calls use the same
+registry. Standalone calls to a hasher bypass the registry's protection.
+
+Saturated work is rejected immediately with `password_work_busy` (HTTP 503),
+including missing-email and passwordless-account login attempts. Overload is
+propagated separately from incorrect credentials. Overloaded password writes leave
+credentials and one-time tokens unchanged; optional rehashing can be skipped
+after successful login verification. The limiter does not queue requests or
+cancel an already-running KDF. Capacity remains held until the KDF finishes.
+
+The cap bounds active operations, not total RAM or total requests. Four default
+Argon2id operations need roughly 256 MiB of working memory, with additional
+headroom for the application and garbage collection. Verification honors stored
+parameters, so budget for older hashes with higher costs too. Multiple private
+limiters and replicas have independent budgets. Keep route/IP rate limiting and
+edge protection in place. See [password work limits](./configuration.mdx#password-work-limits).
 
 ### Compatibility and migration
 
@@ -30,7 +53,7 @@ Stored hashes select their verifier by their own format prefix (`$2a$`, `$2b$`, 
 
 ### Password pepper and rehashing
 
-Password peppering is off by default. `WithPasswordPepper` enables a versioned keyring. For a versioned row, go-auth first computes `base64(HMAC-SHA256(passwordPepperKey, password))`; bcrypt or Argon2id then hashes that fixed-length value.
+Password peppering is off by default. `WithPasswordHashing`'s `Pepper` enables a versioned keyring. For a versioned row, go-auth first computes `base64(HMAC-SHA256(passwordPepperKey, password))`; bcrypt or Argon2id then hashes that fixed-length value.
 
 Pepper selection is explicit, not trial-based. `users.password_pepper_version = NULL` means the row is unpeppered and the KDF receives the raw candidate; a non-zero value selects exactly one key from `PasswordPepperConfig.Keys` before the same prefix-selected KDF runs. This makes verification O(1) regardless of keyring size and gives wrong passwords the same public `invalid_credentials` shape. An unavailable version fails closed and performs a dummy comparison through the real stored KDF and parameters when parseable, or through the real current KDF when the stored hash is malformed; it never falls back to another pepper or to the raw password.
 
@@ -82,6 +105,10 @@ Ordinary logout only revokes and clears the selected current session. Session li
 
 ## OAuth
 
+Callbacks parse GET queries and bounded URL-encoded POST forms explicitly. POST
+bodies are limited to 64 KiB; multipart and other representations are rejected
+before state consumption. Callback parsing never creates multipart temporary files.
+
 Unlinking a provider deletes all of that user's identities under the selected provider name. The last-method guard counts only a password or identities under other provider names, so multiple identities under one provider cannot bypass it.
 
 Google and GitHub reject non-success profile HTTP responses and missing subject IDs. The shared callback also rejects nil profiles, blank subject IDs, and provider names that do not match the requested provider before any identity lookup or linking. A new OAuth account requires a valid email address. A previously linked identity can still authenticate when its current profile omits email. Invalid profiles return the generic `provider_error`.
@@ -89,6 +116,14 @@ Google and GitHub reject non-success profile HTTP responses and missing subject 
 OAuth uses **PKCE** (S256) on every provider, including ones that do not strictly require it: a random 64-byte code verifier is generated per flow, its SHA-256-derived challenge is sent in the authorization request, and the verifier is only revealed at the token exchange. An intercepted authorization code is useless without it. A random, single-use **state token** is stored by hash and bound to the initiating browser with a short-lived, host-only `HttpOnly` cookie; the callback requires both copies. Reusing a state token returns `state_used`, and an expired one returns `state_expired`. Provider linking also binds the state to the exact initiating session token and validates that session again at callback.
 
 An OAuth-provided email is only treated as verified when the provider guarantees it. For GitHub, a non-empty public profile email specifically, since GitHub only allows verified addresses to be set as public. Linking a new provider to an existing account requires that account to already be authenticated (`unauthorized` otherwise), and unlinking is blocked (`cannot_unlink_last_provider`) if it would leave the account with no way to log in at all, with no password and no remaining linked provider.
+
+Provider-link finalization rechecks the current user, exact initiating session
+token and already-claimed state's bindings and expiry after provider exchange.
+The user and session stay locked through the provider-account insert in one
+transaction. A reset, email replacement or session revocation that commits first
+therefore prevents an in-flight callback from adding a new authentication method.
+The provider request itself does not hold database locks. The link audit event
+retains its existing post-commit, non-transactional delivery behavior.
 
 **The OAuth callback is the one HTML response in an otherwise all-JSON API.** It sets cookies via `Set-Cookie` (unreliable on cross-origin 302 redirects in some browsers) and then redirects client-side via a small inline script. This HTML response sets `X-Content-Type-Options: nosniff` and `Content-Security-Policy`. Built-in JSON responses set their content type, error writers also set `nosniff`, and the CSRF-token endpoint sets `Cache-Control: no-store`; the host application supplies any additional headers.
 
@@ -189,6 +224,11 @@ non-delegable. Delegated role management is bounded by the actor's currently
 held keys and blocks self role editing/assignment and protected-admin transitions.
 Permission checks do not replace resource ownership or organization membership.
 
+Business-permission deletion also checks the actor's held-key delegation bound
+and refuses definitions referenced by any role. An unused definition needs a
+protected administrator for deletion; delegated definition-delete access alone
+does not authorize deleting arbitrary unused keys.
+
 The schema binds `app_permissions.is_system` to the exact lowercase `goauth.app.`
 key prefix with a CHECK constraint. Direct inserts and updates cannot mark a
 library key as business-owned or a business key as library-owned. The service
@@ -230,6 +270,14 @@ When enabled, security-critical transactional paths (registration, successful lo
 
 Password reset and password change also invalidate unused email 2FA login challenges in the same transaction as the password and session changes.
 
+Both operations also delete unused password-reset tokens in that transaction.
+A reset link issued before a completed password change cannot replace the new
+password, even when the caller keeps its current session. Reset-token issuance
+locks and rechecks the password/pepper/email snapshot before storing a link;
+issuance that loses a concurrent credential change sends nothing. Reset redemption
+takes the user lock before claiming its token, preserving the credential flows'
+user-before-token lock order. Delivery after commit cannot recreate a revoked link.
+
 Admin bans commit the ban, session deletion, and audit record together; unbanning and disabling 2FA commit their state change and audit record together. Enabling 2FA commits the enabled flag, any requested deletion of other sessions, and its audit record together. A failed revocation rolls back the state change. A failed audit write rolls it back only when the event's `EnqueueFailureMode` is fail-closed; the default fail-open policy logs/counts the failure and permits the change.
 
 ## Secrets
@@ -238,15 +286,15 @@ Startup validates the complete cloned configuration after resolving defaults and
 
 `WithSecret` supplies the required application-wide root secret and must be at least 32 bytes (`NewConfig` rejects anything shorter, since HMAC-SHA256 wants a full-strength key). It is never used directly as key material: HKDF-SHA256 derives four independent subkeys with distinct purpose strings: CSRF signing, 2FA challenge binding, OAuth token encryption, and OTP pepper. A compromise of one derived purpose's key does not hand over the others. Nothing about the secret or its derived keys is logged or exposed via any endpoint.
 
-The two pepper features are deliberately separate. `OTPPepper` is always derived from `WithSecret` using `goauth-otp-pepper-v1` and protects low-entropy 2FA, verification, set-password, and delete-account codes. The optional password pepper takes independently versioned input from `WithPasswordPepper` and derives each version's HMAC key with `goauth-password-pepper-v1`. They address different offline-guessing threats and are not interchangeable; no password operation reads the OTP pepper, and no OTP operation reads the password pepper.
+The two pepper features are deliberately separate. `OTPPepper` is always derived from `WithSecret` using `goauth-otp-pepper-v1` and protects low-entropy 2FA, verification, set-password, and delete-account codes. The optional password pepper takes independently versioned input from `PasswordHashingConfig.Pepper` and derives each version's HMAC key with `goauth-password-pepper-v1`. They address different offline-guessing threats and are not interchangeable; no password operation reads the OTP pepper, and no OTP operation reads the password pepper.
 
 Rotating `WithSecret` invalidates every outstanding CSRF token and 2FA challenge binding, makes previously stored OAuth provider tokens undecryptable, and changes the OTP pepper. It does not change the independently configured password pepper or invalidate password hashes. There is no general dual-key rotation window for the affected keys today, so plan rotations around those consequences rather than treating the root secret as a drop-in value change.
 
 ## Password pepper
 
-Password peppering is optional defense in depth against a database-only disclosure; bcrypt or Argon2id remains mandatory underneath it. Enable it with `WithPasswordPepper(PasswordPepperConfig{...})`, using at least 32 bytes of independently generated secret material per version, stored outside the password database and separately from `WithSecret`. Omitting the option leaves passwords unpeppered and skips the HMAC operation entirely. Selecting a current version whose key is missing or empty fails configuration at startup, so an unset environment variable cannot silently weaken a deployment that intended to opt in.
+Password peppering is optional defense in depth against a database-only disclosure; bcrypt or Argon2id remains mandatory underneath it. Enable it with `WithPasswordHashing(PasswordHashingConfig{Pepper: PasswordPepperConfig{...}})`, using at least 32 bytes of independently generated secret material per version, stored outside the password database and separately from `WithSecret`. Omitting `Pepper` leaves passwords unpeppered and skips the HMAC operation entirely. Selecting a current version whose key is missing or empty fails configuration at startup, so an unset environment variable cannot silently weaken a deployment that intended to opt in.
 
-All instances must receive the same version-to-secret mapping. Key derivation is pure and deterministic and introduces no boot time or other per-process state, so no rotation-timestamp field is needed. This differs from `PepperRotatedAt`, which records the operator-controlled *time* the OTP pepper changed; that timestamp is not key material and has no role in password verification.
+All instances must receive the same version-to-secret mapping. Key derivation is pure and deterministic and introduces no boot time or other per-process state, so password peppering has no rotation-timestamp field. `SecurityConfig.SecretRotatedAt` instead records when the current application secret (`WithSecret`) became active. It classifies older short-lived codes and has no role in password verification.
 
 New registration, invite registration, set-password, and admin-created users pass through the same password pipeline and persist its current version beside the hash. Password change and reset normally use that version too, but an older rolling-deploy node preserves the row's higher version when it has the preloaded key; if that key is unavailable, hashing fails closed instead of falling back to a lower version. Existing `NULL` rows verify unpeppered and then use the same guarded rehash path described under [Password hashing and hasher migration](#password-hashing-and-hasher-migration). Versioned rows select one exact historical key; verification never loops over the keyring.
 
@@ -256,22 +304,47 @@ Password reset is one database transaction after the intentionally out-of-transa
 
 For code-confirmed account deletion through the coordinator wired by `goauth.New`, the validated deletion code is conditionally consumed in the same database transaction as membership/counter maintenance, session removal, and user deletion. A failed token write or a later deletion failure rolls the claim back. Successful user deletion may cascade the token row; the service does not attempt another token write after commit. The audit record joins the same transaction. Existing databases must have the documented foreign-key configuration in place.
 
+Password-confirmed deletion performs the KDF before acquiring locks, then
+rechecks that exact password hash, pepper version and authentication metadata
+under the coordinator's account-mutation guard. A password change/reset or
+authentication-state change that wins that race rejects the stale deletion as
+`invalid_credentials`; a current ban returns `user_banned`. The recheck precedes
+all membership, counter, session and user deletion writes and their audit event.
 
-`New()` validates distinct stored versions whenever a keyring is configured. The database ping and stored-version query share a 10-second startup deadline, so an unavailable database fails construction instead of leaving startup blocked indefinitely. Never replace key material under an existing version. Losing a referenced key locks out those rows; if a pepper is compromised, forced password resets may still be appropriate because rotating it cannot revoke an attacker's copy of the leaked database and old key. `PepperRotatedAt` cannot solve that: a timestamp can classify a short-lived OTP as stale but cannot recreate password-verification key material. See [OWASP's password pepper guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#peppering) before opting in.
+
+`New()` validates distinct stored versions whenever a keyring is configured. The database ping and stored-version query share a 10-second startup deadline, so an unavailable database fails construction instead of leaving startup blocked indefinitely. Never replace key material under an existing version. Losing a referenced key locks out those rows; if a pepper is compromised, forced password resets may still be appropriate because rotating it cannot revoke an attacker's copy of the leaked database and old key. `SecurityConfig.SecretRotatedAt` cannot solve that: a timestamp can classify a short-lived OTP as stale but cannot recreate password-verification key material. See [OWASP's password pepper guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#peppering) before opting in.
 
 Set-password confirmation also requires the stored password hash to be NULL when writing. If a distinct live code or another credential write installed a password first, the losing confirmation rolls back its code claim and leaves that password unchanged.
 
+The final set-password claim also checks the exact token ID, hash, owning user,
+set-password purpose, unused state and expiry. Its decision time is sampled
+after acquiring the user and token locks, so hashing and database waits do not extend a
+code's lifetime. The user's current email must match the address proved by the
+code. Token consumption and password installation join the same transaction,
+including an existing caller transaction; outer rollback restores both rows.
+
 ## Secret rotation and the OTP pepper timestamp
 
-Codes issued before a rotation were hashed with an HMAC under a pepper that no longer exists, so they can never verify without special handling and would otherwise fail as `invalid_code`, indistinguishable from a typo. Pair every secret rotation with `WithPepperRotatedAt`, set to the moment the new secret went live:
+Rotating `WithSecret` changes its derived OTP pepper. Codes hashed under the old pepper can no longer verify. Record the UTC moment the new application secret became active in `SecurityConfig.SecretRotatedAt`. Include it in your existing `WithSecurity` call alongside your other settings; each call replaces the whole group. For example, these options use the default security policy and record a rotation:
 
 ```go
-goauth.NewConfig(
-    goauth.WithSecret(os.Getenv("AUTH_SECRET")),
-    goauth.WithPepperRotatedAt(time.Date(2026, 9, 11, 18, 0, 0, 0, time.UTC)),
-    // ...
-)
+goauth.WithSecret(os.Getenv("AUTH_SECRET")),
+goauth.WithSecurity(goauth.SecurityConfig{
+    PasswordPolicy: domain.PasswordPolicy{ // optional; all-zero selects defaults
+        MinLength:        8,     // optional, default 8
+        MaxLength:        128,   // optional, default 128
+        RequireLetter:    true,  // optional; default true for an all-zero policy
+        RequireUppercase: false, // optional; default false for an all-zero policy
+        RequireDigit:     true,  // optional; default true for an all-zero policy
+        RequireSpecial:   false, // optional; default false for an all-zero policy
+    },
+    AllowEmailChange: false, // optional, default false
+    AllowHTTPURLs: nil,      // optional, default nil: allow HTTP only in development
+    SecretRotatedAt: time.Date(2026, 9, 11, 18, 0, 0, 0, time.UTC), // optional, default zero
+}),
 ```
+
+`SecretRotatedAt` is metadata: setting it does not rotate any key. There is no separate OTP-pepper timestamp or password-pepper timestamp. Password pepper rotation uses `WithPasswordHashing`'s versioned `Pepper` keys independently of `WithSecret`.
 
 Pre-rotation 2FA codes return `two_factor_code_expired`; set-password and
 delete-account codes return their expiry errors. Those flows locate the stored
@@ -330,6 +403,15 @@ This library handles auth-specific correctness. It does not, and cannot, cover:
 
 ## Organization permission boundaries
 
+Fixed-role organization invitations also retain their issuer's authority as a
+live requirement. Creation, renewal and acceptance check that the issuer still
+exists and is not banned, then check current membership under transaction locks.
+The issuer's original session need not remain alive. Renewing an Owner
+invitation requires an Owner; renewal
+and acceptance reject an issuer who can no longer grant the proposed role.
+Delete and recreate that invitation under a currently authorized issuer.
+Email delivery occurs after the mutation transaction commits.
+
 Org permissions are separately opt-in. Backend checks load the current user,
 membership, role, definition and grants for the requested organization. Missing
 membership remains `org_member_not_found`; denied role/grant access is
@@ -359,9 +441,63 @@ deadlocks. When audit is enabled, org authorization audit events identify the
 actor and organization and mark successful changes with `success: true`. They
 use the configured durable audit pipeline.
 
-Use `RequireOrgPermissionScope` or `RequireActiveOrgPermissionScope` for custom
-business routes, and constrain every application-owned query by `scope.OrgID`.
+Use `ProtectOrgScope` or `ProtectActiveOrgScope` for browser business routes,
+and constrain every application-owned query by `scope.OrgID`. These include the
+complete browser chain and obtain the scope's fixed membership role from the
+same live permission check. The lower-level `RequireOrgPermissionScope` and
+`RequireActiveOrgPermissionScope` include authentication and authorization only.
 Access response flags are informational. The library cannot authorize individual
 application resources without the application's own tenant/resource predicates.
 
 For application HTTP routes, prefer `Auth.Protect(pattern, handler)`, which combines the configured rate limiter with mandatory browser CSRF, session authentication and email-verification enforcement. Put ownership or role/permission checks inside it. `RequireAuth` alone only applies authentication and verification; see [application routes](./guides/application-routes.mdx).
+
+Nested authentication from the same middleware instance reuses a private proof
+within the request while credentials, session context and identity are unchanged.
+Public context setters cannot create that proof. New requests authenticate again;
+this is not a cross-request authorization cache.
+
+## Email-address replacement
+
+Enable with `WithSecurity(SecurityConfig{AllowEmailChange: true})`. The flag
+defaults to false and requires a configured mailer when enabled.
+
+Opt-in email replacement requires a live initiating session and current
+verification/MFA policy, both mailbox codes, and the current password when it
+is an enabled method for the account. Requests are tied to exact account,
+current email, session/context and a credential/authentication fingerprint.
+Password replacement and 2FA preference changes also cancel proofs inside their
+transactions, including kept-session and same-password changes. Restoring an
+old preference cannot revive an earlier proof.
+
+Proofs use request/destination-separated inputs to the OTP HMAC primitives and
+constant-time comparison. Ten-minute total validity, five persisted failed
+guesses, three starts/account/hour, and three resends/mailbox with a one-minute
+cooldown bound abuse. Replacement preserves the hourly budget; resends preserve
+guesses and expiry. Route/IP limits remain additional controls.
+
+Exhausting the attempt budget clears both proof hashes immediately. With the
+mail worker running, its minute-based maintenance pass clears expired hashes
+in batches of up to 100 requests, retaining the account's hourly start budget.
+Each cleanup write checks the request ID and expiry so it cannot erase a newer
+replacement. Expiry itself is enforced immediately, independently of cleanup.
+
+Completion locks user, initiating session and request before rechecking expiry.
+The transaction updates only email/verification timestamps, consumes proofs,
+revokes all app/admin sessions and deletes account-bound verification tokens,
+including reset, set-password, deletion, 2FA and OAuth linking proofs. Public
+OAuth state without an account ID continues through the existing current-policy
+flow; provider subject links and memberships remain unchanged. Reset redemption
+additionally reasserts the proved address under the user lock.
+
+The transaction enqueues code-free notices to both addresses independently of
+audit enablement. The existing leased recovery worker delivers them at least
+once with five attempts and its documented backoff/retention. Delivery cannot
+undo a committed email change. Audit events are `email.change.requested` and
+`email.changed`; enqueue failures retain the configured audit policy. Proof
+emails are sent after commit, outside SQL locks. Failed rendering/delivery
+conditionally cancels that exact proof version and preserves newer requests.
+
+Target occupancy is checked only after both proofs, using the unique write and
+`email_change_unavailable`. This workflow requires access to the existing
+mailbox; there is no lost-mailbox recovery or admin bypass. Custom transports
+supply browser protections and trusted actor/session attribution.

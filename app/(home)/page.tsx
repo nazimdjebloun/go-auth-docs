@@ -126,7 +126,8 @@ export default function HomePage() {
             Start with the <Link href="/docs/guides/onboarding" className="underline underline-offset-4">complete browser example</Link>.
             {' '}Apply <Link href="/docs/migrations" className="underline underline-offset-4">auth migrations</Link> before starting the app;
             {' '}<code>New</code> checks database readiness and never runs migrations. Production examples need a configured
-            {' '}<Link href="/docs/installation" className="underline underline-offset-4">mailer</Link> for email features.
+            {' '}<Link href="/docs/installation" className="underline underline-offset-4">mailer</Link> for email features,
+            {' '}and the <Link href="/docs/guides/client/security-basics" className="underline underline-offset-4">Before you ship</Link> guide covers backend and browser hardening before launch.
           </p>
           <Tabs items={['App', 'Authentication', 'Provider', 'Session', 'Browser', 'Database', 'Security', 'Organizations']}>
             <Tab>
@@ -293,7 +294,6 @@ goauth.WithApp(goauth.AppConfig{
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`goauth.WithSecurity(goauth.SecurityConfig{
-
     PasswordPolicy: domain.PasswordPolicy{
         MinLength:        8,
         MaxLength:        128,
@@ -304,6 +304,15 @@ goauth.WithApp(goauth.AppConfig{
     },
 
     AllowHTTPURLs: goauth.RequireHTTPSEmailLinks(),
+
+    // Optional self-service email replacement (default off; needs a
+    // mailer and migration revision 4). Each WithSecurity call replaces
+    // the whole group, so include every field in one call.
+    AllowEmailChange: true,
+
+    // Rotating WithSecret? Set SecretRotatedAt once, in UTC, to when the
+    // new secret became active. Zero leaves code-expiry classification
+    // disabled. It records rotation only; it rotates no key.
 }),
 
 // Lengths count Unicode code points. Explicit rule flags are literal.
@@ -324,7 +333,13 @@ goauth.WithRateLimit(ratelimit.Config{
         Requests: 60,
         Window:   time.Minute,
     },
-}),`} />
+}),
+
+// Password hashing groups the algorithm, pepper and work limits in one
+// call. Omit it for bcrypt cost 12 with a private four-operation limit;
+// Concurrency lowers that, or share one WorkLimiter across Auth
+// instances. Busy password work returns 503 password_work_busy, distinct
+// from wrong-password errors. Password policy stays in WithSecurity.`} />
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`goauth.WithOrganizations(goauth.OrganizationConfig{
