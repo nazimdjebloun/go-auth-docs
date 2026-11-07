@@ -63,6 +63,11 @@ const features = [
     description: 'Swap SMTP for Resend, Postmark, or SES behind one interface; replace the email templates just as easily.',
   },
   {
+    icon: '⛁',
+    title: 'Optional Redis Cache',
+    description: 'Encrypted session and token snapshots with SQL always authoritative, plus shared rate-limit and 2FA counters across every replica.',
+  },
+  {
     icon: '⎔',
     title: 'Multi-Driver Storage',
     description: 'PostgreSQL, MySQL, or SQLite — the library manages the connection, or borrows one you already opened.',
@@ -289,6 +294,17 @@ goauth.WithApp(goauth.AppConfig{
 // Other drivers:
 // goauth.WithApp(goauth.AppConfig{
 //     Database: goauth.DatabaseConfig{Driver: goauth.DriverSQLite},
+// })
+
+// Optional Redis cache: pass your own go-redis v9 client
+// (standalone, Sentinel, or Cluster). You own opening and
+// closing it. SQL stays the authority — snapshot misses and
+// failures fall back to SQL, and rate-limit backend errors
+// keep their existing fail-closed 429 behavior.
+// goauth.WithRedis(goauth.RedisConfig{
+//     Client: redisClient,
+//     // Sessions, Tokens, RateLimits, TwoFactorNotifications:
+//     // nil enables a capability; a *false pointer opts out.
 // })
 `} />
             </Tab>
