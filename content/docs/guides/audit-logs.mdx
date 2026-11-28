@@ -123,7 +123,7 @@ removed role links, and reinstalling never restores those links.
 Events emitted before an account is resolved — failed/locked login, admin login failure, verification send, and password-reset request — leave `actor_id` null and put the submitted address in `metadata.email`. This keeps PostgreSQL's UUID-typed actor column valid while preserving the security signal.
 
 <Callout type="info" title="Admin-organization events are always distinct from the self-service ones">
-  A platform admin using `auth.Services().Org.AdminDeleteOrg`/`AdminRemoveMember`/`AdminUpdateMemberRole` publishes `admin.org.*`, never the plain `organization.*` type the org's own owner/admin would publish for the same action — so "the owner deleted their org" and "a platform admin force-deleted it" never look identical in the log. `admin.org.deleted` also carries the org's `name`/`slug` in its `metadata`, snapshotted at the moment of deletion — the `organizations` row is hard-deleted, so nothing else could resolve `orgId` back to a name afterward (the same limitation as the deleted-user email case below, applied to orgs).
+  A platform admin using `auth.Services().AdminOrg.AdminDeleteOrg`/`AdminRemoveMember`/`AdminUpdateMemberRole` publishes `admin.org.*`, never the plain `organization.*` type the org's own owner/admin would publish for the same action — so "the owner deleted their org" and "a platform admin force-deleted it" never look identical in the log. `admin.org.deleted` also carries the org's `name`/`slug` in its `metadata`, snapshotted at the moment of deletion — the `organizations` row is hard-deleted, so nothing else could resolve `orgId` back to a name afterward (the same limitation as the deleted-user email case below, applied to orgs).
 </Callout>
 
 ## Querying audit logs
@@ -220,7 +220,26 @@ result, err := auth.Services().Admin.ListAuditLogs(ctx, api.AdminListAuditLogsIn
 // result.Events
 ```
 
-`auth.Services().Admin.ListAuditLogs` — not `auth.Services().AuditLog.List` directly — is the supported programmatic path: it resolves `EventActorEmail`/`TargetEmail` to IDs and enforces that the calling actor is an admin, like the other `auth.Services().Admin` methods.
+`auth.Services().Admin.ListAuditLogs` is the programmatic path for an administrator: it resolves `EventActorEmail`/`TargetEmail` to IDs and enforces that the calling actor is an admin, like the other `auth.Services().Admin` methods.
+
+Backend code with no admin caller, such as a nightly export job, reads the log through `auth.Trusted().AuditLog`. It checks no caller and resolves no email, so its filters take IDs only:
+
+```go
+input := api.ListAuditLogsInput{EventTypes: []string{"login.failed"}, Limit: 200}
+for {
+    events, err := auth.Trusted().AuditLog.List(ctx, input)
+    if err != nil {
+        return err
+    }
+    // export events
+    if len(events) < input.Limit {
+        break
+    }
+    input.Offset += len(events)
+}
+```
+
+`List` returns entries newest first; `Limit` 0 selects 50 and larger values are capped at 200. `Count` and `CountByDay` take the same filters and ignore `Offset` and `Limit`, and `Get(ctx, id)` returns one entry or `domain.ErrAuditLogNotFound`.
 
 ---
 
@@ -255,13 +274,13 @@ const { count } = await apiRequest(API_BASE, "GET", "/admin/audit-logs/count?eve
 
 See [Client → Audit logs](./client/admin.mdx#audit-logs) for the wrapper.
 
-`GET /admin/users/{id}/audit-logs/count` is the same, scoped to one user (see below).
+`GET /admin/users/{userID}/audit-logs/count` is the same, scoped to one user (see below).
 
 ---
 
-### List one user's audit logs — `GET /admin/users/{id}/audit-logs`
+### List one user's audit logs — `GET /admin/users/{userID}/audit-logs`
 
-Identical query params and response shape to the endpoint above — this one just forces `target_user_id` to the `{id}` in the path, overriding anything passed in the query string for `target_user_id`/`targetEmail`. Its total lives at `GET /admin/users/{id}/audit-logs/count`.
+Identical query params and response shape to the endpoint above — this one just forces `target_user_id` to the `{userID}` in the path, overriding anything passed in the query string for `target_user_id`/`targetEmail`. Its total lives at `GET /admin/users/{userID}/audit-logs/count`.
 
 #### curl
 

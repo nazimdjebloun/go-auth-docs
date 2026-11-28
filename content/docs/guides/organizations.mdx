@@ -6,10 +6,16 @@ icon: "Building2"
 
 # Organizations
 
+Self-service Go examples use an authenticated `api.Actor` named `actor`, obtained
+from `Auth.Authenticate` (its `.Actor`) or `middleware.Actor` after authentication.
+`Auth.Account(actor)` binds the target account and rechecks current access on
+each call. See [service capabilities](./service-capabilities.mdx).
+
 The role rules on this page describe the default fixed-role mode. Opt into
 [org permissions](./org-permissions.mdx) for custom roles, custom business definitions and exact
-operation grants. In that mode built-in roles retain their preset powers, while
-custom roles receive explicit grants and use the separate authorization API.
+operation grants. In that mode the owner retains full access; admin/member begin with once-only
+preset grants that the owner can edit. Custom roles receive explicit grants
+through the separate authorization API.
 Membership JSON exposes `orgRoleId` and `orgRoleAssignmentRevision`; `role` remains
 the fixed classification. Invites accept `orgRoleId` plus `expectedRoleRevision`
 in place of `role`. Use permission middleware to enforce custom-role access.
@@ -38,8 +44,8 @@ goauth.WithOrganizations(goauth.OrganizationConfig{
 
 **Expected errors**
 
-- `organizations.max_orgs_per_user must be between 0 and 100 (0 = default 100)`
-- `organizations.invite_ttl must be positive` — hint: only reachable via an explicit negative value.
+- `Organizations.MaxOrgsPerUser: must be between 0 and 100 (0 selects the default of 100)`
+- `Organizations.InviteTTL: must be positive` — hint: only reachable via an explicit negative value.
 
 Full reference: [Configuration → WithOrganizations](../configuration.mdx#withorganizations-optional).
 
@@ -112,11 +118,7 @@ curl -X POST https://api.myapp.com/auth/orgs \
 Go examples on this page import `github.com/nazimdjebloun/go-auth/api` for operation inputs and results.
 
 ```go
-org, err := auth.Services().Org.CreateOrg(ctx, api.CreateOrgInput{
-    Name:    "Acme Inc",
-    Slug:    "acme",
-    OwnerID: userID,
-})
+org, err := auth.Account(actor).Org.CreateOrg(ctx, api.CreateOwnOrgInput{Name: "Acme Inc", Slug: "acme"})
 ```
 
 ---
@@ -181,15 +183,15 @@ curl "https://api.myapp.com/auth/orgs/count?search=acme" -b cookies.txt -c cooki
 #### Programmatic (Go)
 
 ```go
-result, err := auth.Services().Org.ListUserOrgs(ctx, api.ListUserOrgsInput{
-    UserID: userID, Offset: 0, Limit: nil, // nil = default 20; &0 = unlimited
+result, err := auth.Account(actor).Org.ListUserOrgs(ctx, api.ListOwnOrgsInput{
+    Offset: 0, Limit: nil, // nil = default 20; &0 = unlimited
     OrderBy: api.UserOrgSortCreatedAt, OrderDirection: api.SortDescending,
 })
 // result.Orgs, result.Limit, result.Offset
 
 search := "acme"
-n, err := auth.Services().Org.CountUserOrgs(ctx, api.ListUserOrgsInput{
-    UserID: userID, Search: &search,
+n, err := auth.Account(actor).Org.CountUserOrgs(ctx, api.ListOwnOrgsInput{
+    Search: &search,
 })
 ```
 
@@ -197,8 +199,8 @@ n, err := auth.Services().Org.CountUserOrgs(ctx, api.ListUserOrgsInput{
 
 ```go
 role := domain.OrgRoleOwner
-owned, err := auth.Services().Org.ListUserOrgs(ctx, api.ListUserOrgsInput{
-    UserID: userID, Role: &role,
+owned, err := auth.Account(actor).Org.ListUserOrgs(ctx, api.ListOwnOrgsInput{
+    Role: &role,
 })
 ```
 
@@ -355,13 +357,15 @@ Auth: org member. Query params, all optional:
       "userId": "b3f1...",
       "role": "owner",
       "joinedAt": "2026-08-01T09:00:00Z",
-      "user": { "...": "the full domain.User for this member" }
+      "user": { "id": "b3f1...", "email": "ada@example.com", "name": "Ada" }
     }
   ],
   "limit": 20,
   "offset": 0
 }
 ```
+
+`user` is the member's profile as fellow members see it: `id`, `email` and `name`, nothing else. The account's platform role, ban and verification status, two-factor status and login times belong to the platform rather than the organization, so only [`GET /admin/orgs/{orgID}/members`](./admin.mdx#list-an-organizations-members--get-adminorgsorgidmembers) returns them. In Go, `Services().Org.ListMembers` returns `[]api.OrgMemberView`, whose `User` is an `*api.MemberProfile`.
 
 The total lives at `GET /auth/orgs/{orgID}/members/count` (accepts `role` and `search`, ignores pagination) so the list doesn't run a `COUNT(*)` per page.
 
@@ -447,8 +451,8 @@ curl -X POST https://api.myapp.com/auth/orgs/a1b2.../leave \
 err := auth.Services().Org.RemoveMember(ctx, api.RemoveMemberInput{
     OrgID: orgID, UserID: targetUserID, ActorID: callerUserID,
 })
-// leaving is the same call with your own ID as UserID (the actor is you):
-err = auth.Services().Org.LeaveOrg(ctx, api.LeaveOrgInput{OrgID: orgID, UserID: callerUserID})
+// Self-leave derives the user from the authenticated account:
+err = auth.Account(actor).Org.LeaveOrg(ctx, orgID)
 ```
 
 ---
@@ -513,7 +517,7 @@ Setting an active org locks the membership while writing the session. If a membe
 
 ### Tenant-safe application handlers
 
-For routes that query tenant-owned application data, use `RequireActiveOrgScope`. It authenticates the request, checks that the session has an active organization with at least the required role, and invokes the handler with a non-empty `goauth.OrgScope` only after those checks succeed:
+For routes that query tenant-owned application data, use `HandleOrg` with `goauth.ActiveOrgRole`. It authenticates the request, checks that the session has an active organization with at least the required role, and invokes the handler with a non-empty `goauth.OrgScope` only after those checks succeed:
 
 ```go
 type ProjectStore struct {
@@ -537,21 +541,19 @@ func getProject(w http.ResponseWriter, r *http.Request, scope goauth.OrgScope) {
     // handle err and encode project
 }
 
-mux.Handle(
-    "GET /projects/{projectID}",
-    auth.Protect("GET /projects/{projectID}", auth.RequireActiveOrgScope(domain.OrgRoleMember, getProject)),
-)
+auth.HandleOrg(mux, "GET /projects/{projectID}", getProject,
+    goauth.ActiveOrgRole(domain.OrgRoleMember))
 ```
 
-`RequireActiveOrgScope` includes `RequireAuth`; the surrounding `Protect` reuses that authentication and adds the browser protections. Put `auth.CORS` around the complete method-based router for application preflights. It returns `no_active_org` (400) if the session has no active org and `org_forbidden` (403) if its role is below the required role. For a route that names the tenant in an `{orgID}` path segment, use `RequireOrgScope` with the same handler signature instead. With granular org permissions enabled, prefer `ProtectOrgScope(pattern, key, handler)` or `ProtectActiveOrgScope(pattern, key, handler)` for live permission enforcement and the complete browser chain.
+`HandleOrg` applies the complete browser chain of `Auth.Handle`, including the route's preflight, and runs the guard after authentication. It returns `no_active_org` (400) if the session has no active org and `org_forbidden` (403) if its role is below the required role. For a route that names the tenant in an `{orgID}` path segment, use `goauth.OrgRole(role)` with the same handler signature instead. With granular org permissions enabled, use `goauth.OrgPermission(key)` or `goauth.ActiveOrgPermission(key)` for live permission enforcement.
 
 <Callout type="warning" title="Org authorization does not rewrite your SQL">
   `OrgScope` makes the tenant binding an explicit handler and repository argument, but go-auth cannot inject `org_id` into queries issued by your application. Every read, update, and delete of tenant-owned data must include `scope.OrgID` in its predicate. Filtering only by a caller-controlled resource ID can expose another tenant's row, even when this middleware authorized the request itself.
 </Callout>
 
-The lower-level `RequireActiveOrg(role)` and `RequireOrg(role)` middleware remain available when a conventional `http.Handler` is required. Wrap them inside `RequireAuth`, then read the resolved tenant with `middleware.GetOrgID(ctx)` and `middleware.GetOrgRole(ctx)`. They perform the same authentication and role checks, but recovering the org from context is easier to forget than accepting `OrgScope` directly, so prefer the scoped variants for tenant-owned data routes.
+The same guards also work with `Auth.Handle` when a conventional `http.Handler` is required: `auth.Handle(mux, pattern, handler, goauth.ActiveOrgRole(role))`. Read the resolved tenant with `middleware.OrgID(ctx)` and `middleware.OrgRole(ctx)`. The checks are the same, but recovering the org from context is easier to forget than accepting `OrgScope` directly, so prefer `HandleOrg` for tenant-owned data routes.
 
-An explicit `{orgID}` and the session's active organization are independent selections and can legitimately differ. `RequireOrgScope` authorizes the path organization; `RequireActiveOrgScope` authorizes the active organization stored on the session. Choose one source for a route and use the resulting `scope.OrgID` all the way through its repository calls.
+An explicit `{orgID}` and the session's active organization are independent selections and can legitimately differ. `goauth.OrgRole` and `goauth.OrgPermission` authorize the path organization; `goauth.ActiveOrgRole` and `goauth.ActiveOrgPermission` authorize the active organization stored on the session. Choose one source for a route; guards that mix them panic at setup and use the resulting `scope.OrgID` all the way through its repository calls.
 
 **From a browser client**, `GET /auth/me` includes the current `session` alongside the user. Read `me.session.activeOrgId` to restore the active organization after a reload, and re-fetch after `setActive`/`clearActive` if you need confirmation. The field is also present in the [session-listing](./sessions.mdx#listing-sessions) responses.
 
@@ -584,7 +586,7 @@ curl -X PUT https://api.myapp.com/auth/orgs/active \
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Org.SetActiveOrg(ctx, api.SetActiveOrgInput{SessionID: sessionID, UserID: userID, OrgID: orgID})
+err := auth.Account(actor).Org.SetActiveOrg(ctx, orgID)
 ```
 
 ---
@@ -617,7 +619,7 @@ curl -X DELETE https://api.myapp.com/auth/orgs/active \
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Org.ClearActiveOrg(ctx, api.ClearActiveOrgInput{SessionID: sessionID})
+err := auth.Account(actor).Org.ClearActiveOrg(ctx)
 ```
 
 ---
@@ -722,10 +724,7 @@ curl -X POST https://api.myapp.com/auth/orgs/invites/accept \
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().OrgInvite.AcceptInvite(ctx, api.AcceptInviteInput{
-    UserID:  callerUserID,
-    RawCode: code,
-})
+err := auth.Account(actor).OrgInvite.AcceptInvite(ctx, code)
 ```
 
 ---

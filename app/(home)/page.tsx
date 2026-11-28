@@ -163,11 +163,12 @@ if err != nil {
     log.Fatal(err)
 }
 
-auth, err := goauth.New(cfg)
+auth, err := goauth.New(context.Background(), cfg)
 if err != nil {
     log.Fatal(err)
 }
-// Call auth.Close after your HTTP server shuts down.
+// After your HTTP server shuts down, call auth.Shutdown(ctx),
+// or auth.Close() for a five-second deadline.
 // Signup stays closed until WithRegistration explicitly opens it.`} />
             </Tab>
             <Tab>

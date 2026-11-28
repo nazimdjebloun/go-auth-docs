@@ -6,16 +6,19 @@ icon: "Settings2"
 
 # Configuration
 
-Build the required application, secret, browser and email settings first. Then
-choose authentication and signup behavior, tune passwords and sessions, and
-enable optional features as needed.
+Build application and secret settings, and select the transport. Browser
+deployments also configure origins and cookies. Configure email when the chosen
+policies require it, then select authentication/signup and optional features.
 
 - [Required setup](#required-setup): application/database, root secret, browser origins and email delivery.
+- [Transport selection](#transport-selection): browser HTTP or service-only construction.
 - [Authentication and sessions](#authentication-and-sessions): login methods, signup, OAuth providers, lifetimes and 2FA.
 - [Passwords and security](#passwords-and-security): password policy, hashing, pepper keys and concurrency.
 - [Request protection](#request-protection): rate limits and trusted proxy configuration.
 - [Organizations and permissions](#organizations-and-permissions): optional organizations, app roles and organization roles.
 - [Operations and customization](#operations-and-customization): logging, audit, cleanup and email templates.
+- [Inspect effective configuration](#inspect-effective-configuration): resolved policy, capabilities, ownership and background work.
+- [Configuration errors](#configuration-errors): typed issues, public field paths and stable codes.
 
 ## Build a configuration
 
@@ -80,6 +83,198 @@ checks migration compatibility but never applies migrations. See
   result before deriving keys or initializing services. Options applied after
   `NewConfig` are checked again; startup does not modify the caller's config.
 
+## Transport selection
+
+`WithTransport(TransportBrowser)` constructs browser HTTP routes and helpers.
+It is the default. Configure `WithBrowser` with exact allowed origins and the
+deployment's cookie policy; all browser protections remain enforced.
+
+`WithTransport(TransportServices)` constructs the Go services without browser
+HTTP adapters. Browser origins, API URLs and cookies are not required; HTTP rate
+limiting and permission-management HTTP switches are inactive. Core session,
+password, verification, MFA/binding and permission policies still apply.
+Configured core background work and Redis cache/notification capabilities remain
+available. Your transport supplies credential delivery and rate limiting.
+
+Repeated transport options replace the selection. `WithBrowser` does not select
+a transport. In services mode, browser/HTTP rate-limit intent is inactive;
+selecting browser mode later resolves and validates it again. Existing Auth
+instances retain the transport captured at construction.
+
+`Mount(mux)` returns `ErrHTTPDisabled` in services mode; check its error before
+starting an HTTP server. Handler lookup returns `nil, false`, HTTP middleware
+rejects requests with `503 http_disabled`, and cookie helpers return the error
+without writing cookies. See [service-only backends](./guides/service-only.mdx)
+for complete setup and availability rules.
+
+## Configuration errors
+
+`NewConfig` returns `*goauth.ConfigError` when static settings are invalid.
+`Config.Describe()` and `New` use the same validation for options applied after
+configuration creation. They preserve this type through error wrapping. Nil or
+hand-built configurations are also classified, using the root path `Config`.
+
+Given an `err` from one of these operations, inspect all issues with `errors.As`:
+
+```go
+var failure *goauth.ConfigError
+if errors.As(err, &failure) {
+    for _, issue := range failure.Issues {
+        fmt.Printf("%s [%s]: %s\n", issue.Field, issue.Code, issue.Message)
+    }
+}
+```
+
+This snippet uses `errors` and `fmt`. Stop startup on any error; the loop shows
+how to display all configuration problems at the application boundary. A
+configuration form can attach each issue to `issue.Field` and retain several
+issues for the same field. `errors.As(err, &issue)` with a `*goauth.ConfigIssue`
+target reaches the first individual issue through normal error traversal; use
+`ConfigError.Issues` to enumerate all of them.
+
+Each `ConfigIssue` has `Field`, `Code` and `Message`, serialized as `field`,
+`code` and `message`. Match `Field` and `Code`; `Message` is explanatory prose
+and may change. `Error()` joins field-prefixed messages with newlines. Messages
+name Go fields, constants and options rather than snake_case keys, and the
+required first-run settings include a copyable example. The expected-error
+examples below show `Error()` lines, `Field: message`; `...` abbreviates a
+longer example. The issue list is
+sorted lexicographically by field, code and message for deterministic display;
+do not depend on an issue's position as its identity.
+
+| Code | Go constant | Meaning |
+|---|---|---|
+| `required` | `ConfigRequired` | A required value or selection is absent. |
+| `invalid_value` | `ConfigInvalid` | A value or group has an invalid format or configuration. |
+| `out_of_range` | `ConfigRange` | A size, lifetime or numeric setting is outside its allowed range. |
+| `conflict` | `ConfigConflict` | Settings cannot be used together. |
+| `dependency_required` | `ConfigDependency` | A selected feature requires another setting, service or key. |
+| `insecure` | `ConfigInsecure` | Deployment security policy rejects the selection. |
+| `unsupported` | `ConfigUnsupported` | A driver or enum selection is unsupported. |
+| `duplicate` | `ConfigDuplicate` | A unique name is repeated or reserved by another cookie/provider. |
+
+Handle unknown future codes as validation failures and display their messages.
+These startup diagnostics have no HTTP status mapping and are separate from
+runtime `domain.AuthError` codes.
+
+### Field-path contract
+
+Paths use exported option/configuration vocabulary, without a `Config.` prefix:
+
+- Sections use `App`, `Browser`, `Session`, `Security`, `PasswordHashing`,
+  `Authentication`, `Registration`, `TwoFactor`, `Organizations`, `AppPermissions`,
+  `OrgPermissions`, `Maintenance`, `Email`, `RateLimit` and `Redis`, followed by
+  exported field names. Examples: `App.Database.Driver`, `Session.GraceWindow`,
+  `PasswordHashing.Pepper.CurrentVersion`.
+- Standalone options use `Secret`, `Mailer` and `Transport`. `Providers[i]` identifies the
+  zero-based order of `WithProvider` calls. Provider metadata uses suffixes
+  such as `.Name`, `.ClientID` and `.ClientSecret`.
+- Slices use zero-based indices: `Browser.AllowedOrigins[0]`,
+  `Browser.CORS.AllowedHeaders[1]`, `RateLimit.TrustedIPs[0]`.
+- Password pepper keys use their numeric version:
+  `PasswordHashing.Pepper.Keys[2]`.
+- A group path identifies a multi-field or nested-adapter constraint, such as
+  `App.Database`, `Email`, `Security.PasswordPolicy` or `Redis`. Rate-route map
+  issues point to `RateLimit.Routes`; pattern/exemption conflicts point to
+  `RateLimit.Routes` or `RateLimit.DisabledRoutes`. A pattern under `/auth/` or
+  `/admin/` that looks like a misspelled go-auth route is the one exception that
+  names the submitted entry, as `RateLimit.Routes["POST /auth/logn"]`, because a
+  route pattern is not a secret. Other map keys and submitted text are omitted
+  from diagnostic paths and messages.
+
+Apart from that rate-limit pattern, library-produced configuration issues omit submitted strings, credentials,
+DSNs, provider names and key material. They carry field locations, rule
+descriptions and nonsecret numeric settings; submitted strings are omitted.
+Messages from custom integration startup, database connectivity and schema
+checks are outside this static validation contract. Those errors retain their
+own context/causes and do not become `ConfigError`; inspect them with the usual
+`errors.Is`/`errors.As` handling. Configuration inspection does not prove that
+these later startup checks will succeed.
+
+## Inspect effective configuration
+
+Use `Config.Describe()` to inspect selected effective settings before opening
+connections. It resolves defaults and validates a private copy with the same
+rules as `New`, including options applied after `NewConfig`. On error it returns
+a zero description. It does not check connectivity, schema compatibility or
+custom integration behavior during startup, and starts no workers. Validation
+can consult custom provider/hasher metadata, as it does in `NewConfig`.
+
+```go
+description, err := cfg.Describe()
+if err != nil {
+    return err
+}
+slog.Info("auth configuration", "config", description)
+
+auth, err := goauth.New(ctx, cfg)
+if err != nil {
+    return err
+}
+// Register graceful shutdown for auth, then serve requests.
+slog.Info("auth startup policy", "config", auth.Describe())
+```
+
+`Auth.Describe()` uses the configuration captured by that instance. Later options
+on the original `Config` do not change it. The returned `ConfigDescription` and
+its maps/slices are detached; modifying a report does not configure go-auth.
+Apply options sequentially, without concurrently mutating a `Config`.
+
+| Section | Reported settings |
+|---|---|
+| `Environment`, `Transport`, `Browser` | Normalized environment and selected transport. Browser mode includes resolved API origin, allowed frontend origins and cookie policy. `Browser` is nil/omitted in services mode. Challenge/CSRF/browser-binding cookies are host-only at `/` in browser mode. |
+| `Session` | Effective session, idle, refresh and token lifetimes, maximum lifetime, refresh grace and activity debounce. Explicit zero grace/debounce stays `"0s"`. |
+| `Authentication` | Password/OAuth login and signup selection, public/invited signup, verification and global/admin 2FA policy. Account-specific and action-specific rules still apply. |
+| `Capabilities` | Optional email-change, OAuth, organization and permission services, permission-management HTTP switches, and audit recording. OAuth service availability means providers are registered; method policy controls usable flows. |
+| `Database` | Driver, source (`"url"`, `"db"`, `"pool"`), SQL-handle shutdown ownership and supplied-pool ownership. `URLLimits` contains resolved pool settings only for URL-created connections. Borrowed handle limits remain caller-managed and are not inspected. |
+| `RateLimit` | Browser middleware enablement, store selection (`"disabled"`, `"memory"`, `"redis"`, `"custom"`), ownership, budgets, exemptions and proxy policy. Services mode reports disabled and omits inactive policy values. Overrides do not enable routes. Custom stores and Redis clients remain caller-owned. |
+| `Redis` | Selected session/token caches and rate-limit/2FA notification counters. Redis rate counters are off when route rate limiting is disabled. |
+| `Background` | Library work enabled at startup: maintenance and its interval, recovery email, external audit delivery, audit retention and owned memory-store cleanup. Audit recording alone does not enable external delivery workers. |
+
+Durations are strings in Go duration syntax, such as `"5m0s"` and `"0s"`, in
+both the Go value and JSON. The report deliberately omits root/derived secrets,
+password pepper keys, all database connection strings, SMTP settings, provider
+configuration, Redis client settings/prefixes, and live objects. It contains
+operational deployment details; keep it in backend diagnostics. It is not a
+permission decision, an importable configuration, or a complete configuration
+dump. Worker flags describe startup policy, including after `Auth.Close`; they
+are not live health indicators. A borrowed pgx pool reports `CloseSQLHandle:
+true` for its library-owned adapter and `CloseSuppliedPool: false`.
+
+### Application-owned environment parsing
+
+Your application loads environment variables and chooses options. For example,
+parse an optional deployment switch before adding it to the required option set
+shown above:
+
+```go
+rateEnabled := true
+if raw, present := os.LookupEnv("AUTH_RATE_LIMIT_ENABLED"); present {
+    parsed, err := strconv.ParseBool(raw)
+    if err != nil {
+        return fmt.Errorf("AUTH_RATE_LIMIT_ENABLED: %w", err)
+    }
+    rateEnabled = parsed
+}
+options = append(options, goauth.WithRateLimitEnabled(rateEnabled))
+cfg, err := goauth.NewConfig(options...)
+if err != nil {
+    return err
+}
+description, err := cfg.Describe()
+if err != nil {
+    return err
+}
+slog.Info("auth rate-limit configuration", "enabled", description.RateLimit.Enabled,
+    "store", description.RateLimit.Store)
+```
+
+Here `options` is the application's `[]goauth.Option` containing required
+application, secret, browser and email policy. The snippet uses `os`, `strconv`,
+`fmt`, and `log/slog`. Invalid booleans fail explicitly; the report shows the
+effective selection after option ordering and default resolution. The library
+does not read `AUTH_RATE_LIMIT_ENABLED` itself.
+
 ## Required setup
 
 ### `WithApp`: Required
@@ -91,9 +286,9 @@ goauth.WithApp(goauth.AppConfig{
     Name:    "MyApp",                 // required
     BaseURL: "https://myapp.com",     // required
     Database: goauth.DatabaseConfig{  // required
-        URL: os.Getenv("DATABASE_URL"), // one of URL / DB / Pool: connection string
-        // DB:   preOpenedSQLDB,          // one of URL / DB / Pool: pre-opened *sql.DB, alternative to URL
-        // Pool: preOpenedPgxPool,         // one of URL / DB / Pool: PostgreSQL only, alternative to URL
+        URL: os.Getenv("DATABASE_URL"), // exactly one of URL / DB / Pool
+        // DB:   preOpenedSQLDB,       // alternative to URL; do not set both
+        // Pool: preOpenedPgxPool,     // alternative to URL/DB; requires DriverPostgres
         Driver: goauth.DriverPostgres, // required: DriverPostgres | DriverSQLite | DriverMySQL
 
         // Optional pool settings: apply only to URL-created connections.
@@ -112,17 +307,17 @@ goauth.WithApp(goauth.AppConfig{
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `Name` | `string` | Required | none | Shown in email templates. |
-| `BaseURL` | `string` | Required | none | Must be a valid `http://` or `https://` URL. Base for links in emails. |
+| `BaseURL` | `string` | Conditional | none | Required for browser mode or a configured mailer/SMTP/provider. May be omitted in services mode without those integrations. When supplied, must be a valid `http://` or `https://` URL. Base for application links in emails. |
 | `Database` | `DatabaseConfig` | Required | none | See table below. |
-| `Environment` | `Environment` | Optional | `EnvironmentProd` | One of `dev`, `staging`, `prod` (`development`/`production` are accepted as aliases). Drives the cookie `Secure` default and the email-link `http://` default. |
+| `Environment` | `Environment` | Optional | `EnvironmentProd` | One of `dev`, `staging`, `prod` (`development`/`production` are accepted as aliases). Drives the cookie `Secure` default and the email-link `http://` default. Leaving it unset applies production rules; issues caused by those rules (HTTPS origins, a required mailer, `TLSNone`, `mailer.Log`, insecure cookies) then end with `App.Environment is unset and defaults to EnvironmentProd, ...`. Set `EnvironmentDev` explicitly for local development. |
 
 **`Database` (`DatabaseConfig`)**
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `URL` | `string` | One of `URL` / `DB` / `Pool` | Connection string. The library opens and closes the connection itself. |
-| `DB` | `*sql.DB` | One of `URL` / `DB` / `Pool` | Pre-opened; the library borrows it and never closes it. |
-| `Pool` | `*pgxpool.Pool` | One of `URL` / `DB` / `Pool` | PostgreSQL only. Pre-opened; borrowed, not closed. |
+| `URL` | `string` | Exactly one of `URL` / `DB` / `Pool` | Connection string. The library opens and closes the connection itself. |
+| `DB` | `*sql.DB` | Exactly one of `URL` / `DB` / `Pool` | Pre-opened; the library borrows it and never closes it. |
+| `Pool` | `*pgxpool.Pool` | Exactly one of `URL` / `DB` / `Pool` | Requires `DriverPostgres`. Pre-opened; borrowed, not closed. |
 | `Driver` | `Driver` | Required | One of `DriverPostgres`, `DriverSQLite`, `DriverMySQL`. |
 | `MaxOpenConns` | `int` | Optional | URL-created databases only. Zero selects 25 for PostgreSQL/MySQL or 1 for SQLite. Negative values are rejected. |
 | `MaxIdleConns` | `*int` | Optional | URL-created databases only. Nil selects `min(2, MaxOpenConns)` after defaults; pointer to zero disables idle retention. Must be between zero and the resolved open limit. |
@@ -136,18 +331,33 @@ Borrowed `DB` and `Pool` retain the caller's connection settings and remain open
 SQLite defaults keep one idle connection with no lifetime recycling, preserving an in-memory database between operations. For private `:memory:` databases, keep one open connection, retain it idle, and leave lifetime limits disabled. Increasing connections creates independent private databases; zero idle retention or connection recycling can destroy the database. Use a file-backed database for durable data. Constructor failures release library-owned SQL handles; successful instances release them on `Auth.Close()`.
 
 
-`New` checks connectivity and recorded migration compatibility for every database source before services or workers start, within a shared ten-second startup timeout. Missing, dirty, unknown, checksum-mismatched or incompatible history rejects construction. Borrowed handles remain caller-owned on failure. The former `DatabaseConfig.CheckSchema` field is removed; this check is always enabled.
+`NewConfig` rejects multiple connection sources, unsupported drivers, and a `Pool`
+paired with any driver other than `DriverPostgres`. Use the Go driver constants;
+CLI aliases such as `sqlite` and `pg` are not accepted as Go `Driver` values.
+These checks do not open or ping connections. `New` repeats configuration
+validation, including options applied after `NewConfig`.
+
+**Migration:** Configurations that previously supplied multiple sources must
+remove the unused sources. Previously `Pool` took precedence over `DB`, which
+took precedence over `URL`; there is now no connection-source precedence.
+For example, when borrowing an application's `*sql.DB`, set `DB` and `Driver`
+and leave `URL` empty and `Pool` nil.
+
+`New` checks connectivity and recorded migration compatibility for every database source before services or workers start, within the shared startup timeout (default ten seconds; configure with `WithStartupTimeout`). Missing, dirty, unknown, checksum-mismatched or incompatible history rejects construction. Borrowed handles remain caller-owned on failure. The former `DatabaseConfig.CheckSchema` field is removed; this check is always enabled.
 
 Run [auth migrations](./migrations.mdx) explicitly with deployment credentials. `New` never executes migration DDL; use `VerifySchema` during deployment for structural verification.
 
 **Expected errors**
 
-- `app_name cannot be empty`: `Name` was left blank.
-- `base_url is required`: `BaseURL` was left blank.
-- `base_url must be a valid HTTP or HTTPS URL`: `BaseURL` does not parse as `http://` or `https://`.
-- `database: driver cannot be empty`: `Driver` was left blank.
-- `database: one of URL, DB, or Pool is required`: none of the three connection fields were set.
-- `environment must be one of dev, staging, or prod, got "..."`: `Environment` was set to something other than the recognized values. Leaving it blank is fine (`prod` default).
+- `App.Name: required; the application name shown in emails, e.g. goauth.AppConfig{Name: "Acme"}`
+- `App.BaseURL: required for browser mode, email and OAuth providers; ...`: `BaseURL` was left blank while a browser, mail or provider integration needs it.
+- `App.BaseURL: must be an http:// or https:// URL with a host, ...`: `BaseURL` does not parse as `http://` or `https://` with a host.
+- `App.Database.Driver: required; use DriverPostgres, DriverSQLite or DriverMySQL`
+- `App.Database.Driver: is not supported; use DriverPostgres, DriverSQLite or DriverMySQL`: `Driver` is not a supported Go driver constant.
+- `App.Database: requires one of URL, DB or Pool, ...`: none of the three connection fields were set.
+- `App.Database: must set exactly one of URL, DB or Pool`: multiple connection sources were supplied; remove the unused ones.
+- `App.Database.Pool: requires Driver: DriverPostgres`: a pgx pool was paired with another driver.
+- `App.Environment: must be EnvironmentDev, EnvironmentStaging or EnvironmentProd`: `Environment` was set to something other than the recognized values. Leaving it blank selects `EnvironmentProd`.
 
 ### `WithSecret`: Required
 
@@ -169,10 +379,13 @@ When rotating the root secret, set `SecretRotatedAt` in your existing [WithSecur
 
 **Expected errors**
 
-- `secret: signing secret is required`: nothing was passed.
-- `secret: signing secret must be at least 32 bytes for HMAC-SHA256`: shorter than 32 bytes.
+- `Secret: required; at least 32 random bytes, ...`: nothing was passed.
+- `Secret: must be at least 32 bytes for HMAC-SHA256; generate one with openssl rand -base64 32`: shorter than 32 bytes.
 
 ### `WithBrowser`: Required (`AllowedOrigins`)
+
+Required in `TransportBrowser` (the default); inactive in `TransportServices`.
+This option configures browser policy without changing the selected transport.
 
 Configure the public API origin, exact frontend origins, and browser cookie delivery together. Session lifetimes stay in `WithSession`; password and email-link policy stay in `WithSecurity`.
 
@@ -182,6 +395,11 @@ goauth.WithBrowser(goauth.BrowserConfig{
     AllowedOrigins: []string{
         "https://app.example.com",
         "https://admin.example.com",
+    },
+    CORS: goauth.CORSConfig{ // optional additions to the built-in policy
+        AllowedHeaders: []string{"Idempotency-Key", "X-Request-ID"},
+        ExposedHeaders: []string{"Content-Disposition", "ETag"},
+        // AllowedMethods: []string{"REPORT"}, // only if your app implements it
     },
     Cookies: goauth.CookieConfig{
         Name:               "goauth_session",
@@ -204,6 +422,9 @@ Import `net/http` when setting `SameSite`. All cookie fields can be omitted.
 |---|---|---|
 | `APIURL` | Origin of `AppConfig.BaseURL` | Public HTTP(S) API origin; set explicitly when the API has a different origin. No path, query, fragment, or credentials. |
 | `AllowedOrigins` | Required | Exact frontend origins, including scheme and port. At least one; no wildcards. Drives CORS and mutation origin checks. |
+| `CORS.AllowedHeaders` | No additions | Additional request header names browsers may send. Defaults retain `Content-Type`, `Authorization`, `X-CSRF-Token`, `X-GoAuth-Session`, and `If-Match`. |
+| `CORS.ExposedHeaders` | No additions | Additional response header names JavaScript may read. Defaults retain `X-CSRF-Token` and `Retry-After`. |
+| `CORS.AllowedMethods` | No additions | Additional case-sensitive HTTP methods. Defaults retain `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `OPTIONS`. |
 | `Cookies.Name` | `goauth_session` | Session cookie name. |
 | `Cookies.RefreshName` | `goauth_refresh` | Refresh cookie name. |
 | `Cookies.ChallengeName` | `_2fa_challenge` | Mandatory 2FA browser binding cookie name. |
@@ -216,6 +437,34 @@ Import `net/http` when setting `SameSite`. All cookie fields can be omitted.
 | `Cookies.Secure` | Derived | `nil`: false only for an HTTP API in `EnvironmentDev`; true otherwise. `SecureAlways()` forces true; `SecureNever()` is development-only. |
 
 All these cookies are HttpOnly. Both contexts inherit the same Domain, Path, SameSite, Secure, and session lifetime policy. CSRF cookies (`_csrf` and `_goauth_admin_csrf`), anonymous browser binding cookies, and challenge binding cookies are always host-only at `/`; they do not inherit `Cookies.Domain`. All six configurable names must be valid and distinct and must not collide with reserved CSRF/binding names. Cookie prefix requirements are validated.
+
+#### Application CORS policy
+
+`CORSConfig` adds to the defaults rather than replacing them. Header names are
+deduplicated case-insensitively; methods are case-sensitive. Supply each name as
+one slice entry. Empty slices keep the default policy. A repeated `WithBrowser`
+replaces the browser section, including its CORS additions; slice values are
+copied when the option is applied and when `New` clones the configuration.
+
+`NewConfig` rejects empty names, whitespace, comma-separated lists, non-ASCII
+names, control characters, and `*`. Methods `CONNECT`, `TRACE`, and `TRACK` are
+browser-forbidden and rejected in any case. `New` repeats validation for options
+applied after `NewConfig`.
+
+The configured policy is shared by built-in routes, `Protect`, and `Auth.CORS`.
+`Mount` and `Auth.Handle` register the exact OPTIONS route for each path they
+register, so their preflights need no outer wrapper. For routes registered another
+way, such as `Protect` on a third-party router, route OPTIONS to the wrapper or put
+`auth.CORS` outside the router. Nesting is harmless: every response carries a
+single `Vary: Origin`, including for absent or unlisted origins. Allowed
+preflights finish before authentication and rate accounting. Unlisted origins
+receive no CORS access grants.
+
+Advertising a header or method does not implement its business behavior, register
+a route, or grant authorization. Custom methods still require the signed token
+and Origin/Referer checks; only GET, HEAD, and OPTIONS are treated as safe. CORS
+does not make HttpOnly cookies readable by JavaScript. See the
+[application export example](./guides/application-routes.mdx#application-request-and-response-headers).
 
 #### Independent app and admin sessions
 
@@ -289,15 +538,15 @@ Public password-reset and verification-resend requests are delivered by the dura
 
 **Expected errors**
 
-- `email: Mailer or Email config required — enabled features need it: <reasons>`: reachable in any environment except `EnvironmentDev`, where the log-mailer default fills this in automatically. Empty only when no configured feature actually sends email, in which case there is no error at all.
-- `email: host is required`
-- `email: port must be between 1 and 65535, got N`
-- `email: from address is required`
-- `email: from address "..." is not valid: ...`
-- `email: user and pass must both be set or both be empty`
-- `email: tls mode must be one of TLSNone, TLSStart, or TLSImplicit, got N`
-- `email: TLSNone is only allowed in EnvironmentDev — use TLSStart or TLSImplicit outside development`
-- `mailer: mailer.Log cannot be used outside EnvironmentDev — codes and reset links would be written to application logs instead of delivered`: an explicit log mailer was configured in a non-dev environment.
+- `Email: requires WithMailer or WithEmail; these enabled features send email: <reasons>`: reachable in any environment except `EnvironmentDev`, where the log-mailer default fills this in automatically. Empty only when no configured feature actually sends email, in which case there is no error at all.
+- `Email.Host: required; the SMTP server host`
+- `Email.Port: must be between 1 and 65535, got N`
+- `Email.From: required, e.g. "Acme <no-reply@example.com>"`
+- `Email.From: is not a valid address, ...`
+- `Email: User and Pass must both be set or both be empty`
+- `Email.TLS: must be TLSStart, TLSImplicit or TLSNone, got N`
+- `Email.TLS: TLSNone is only allowed in EnvironmentDev; use TLSStart or TLSImplicit`
+- `Mailer: mailer.Log is only allowed in EnvironmentDev; it writes codes and reset links to application logs instead of delivering them`: an explicit log mailer was configured in a non-dev environment.
 
 ## Authentication and sessions
 
@@ -389,14 +638,15 @@ to verify again. Page loads do not automatically send another email.
 
 **Expected startup errors**
 
-- `authentication: enable EmailPassword or OAuth`.
-- `authentication: OAuth requires at least one WithProvider`.
-- `registration: EmailPassword requires authentication.EmailPassword`.
-- `registration: OAuth requires authentication.OAuth`.
-- Public or invitation signup without any registration method.
-- `registration: invite_ttl must be positive` and
-  `registration: verification_code_ttl must be positive` for negative values.
-- `email: Mailer or Email config required — enabled features need it: <reasons>`.
+- `Authentication: enable at least one sign-in method, e.g. goauth.WithAuthentication(goauth.AuthenticationConfig{EmailPassword: true})`.
+- `Authentication.OAuth: requires at least one WithProvider`.
+- `Registration.EmailPassword: requires Authentication.EmailPassword`.
+- `Registration.OAuth: requires Authentication.OAuth`.
+- `Registration: AllowPublic or InviteSignup is set but no registration method is enabled; ...`:
+  public or invitation signup without any registration method.
+- `Registration.InviteTTL: must be positive` and
+  `Registration.VerificationCodeTTL: must be positive` for negative values.
+- `Email: requires WithMailer or WithEmail; these enabled features send email: <reasons>`.
   The reasons identify `InviteSignup`, `RequireEmailVerification`,
   `RequireEmail2FA`, `DefaultEnabled`, or default admin two-factor policy.
   Development supplies the log mailer when no mailer or SMTP is configured.
@@ -423,11 +673,14 @@ goauth.WithProvider(github.New(github.Config{
 
 **Expected errors**
 
-- `provider: nil provider registered via WithProvider`.
-- `provider: provider with empty name`.
-- `provider: duplicate provider "..."`.
-- `provider "...": client_id is required`: the provider's OAuth2 config has no client ID.
-- `provider "...": client_secret is required`: the provider's OAuth2 config has no client secret.
+Provider issues use the provider's registration index, such as `Providers[0]`.
+
+- `Providers[N]: is nil; WithProvider received a nil provider`.
+- `Providers[N].Name: required; the provider's Name() returned an empty string`.
+- `Providers[N].Name: duplicates another provider's name`.
+- `Providers[N]: OAuth2Config() returned nil`.
+- `Providers[N].ClientID: required; the OAuth client ID issued by the provider`.
+- `Providers[N].ClientSecret: required; the OAuth client secret issued by the provider`.
 
 ### `WithSession`: Optional
 
@@ -447,28 +700,39 @@ goauth.WithSession(goauth.SessionConfig{
 
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `TTL` | `time.Duration` | Optional | `30d` | Absolute hard expiry. |
-| `IdleTTL` | `time.Duration` | Optional | `7d` | Timeout since last activity. Must not exceed `TTL`. |
-| `RefreshTokenTTL` | `time.Duration` | Optional | `30d` | Must not be less than `TTL`. |
+| `TTL` | `time.Duration` | Optional | `30d` | Lifetime of a session token, and of the session cookie that carries it. Each refresh issues a new token valid for another `TTL`, so `TTL` alone does not bound a session. |
+| `IdleTTL` | `time.Duration` | Optional | `7d` | Timeout since last activity. An idle session cannot be refreshed. Must not exceed `TTL`. |
+| `RefreshTokenTTL` | `time.Duration` | Optional | `30d` | Refresh deadline, counted from sign-in and not extended by refresh. After it, the session ends when its current token expires. Must not be less than `TTL`. |
 | `TokenTTL` | `time.Duration` | Optional | `1h` | Lifetime of email verification and password reset tokens. |
-| `MaxLifetime` | `time.Duration` | Optional | `0` (no limit) | If set, must be `>= TTL`. |
-| `GraceWindow` | `*time.Duration` | Optional | `5s` | Window a just-rotated refresh token is still accepted, so two requests racing to refresh do not log the user out. `nil` (the zero value; leave the field out) means "use the default"; a non-nil pointer is used exactly as given, including `goauth.Duration(0)` to turn it off. Set it with `goauth.Duration(...)`, since Go cannot take the address of a duration literal directly. |
+| `MaxLifetime` | `time.Duration` | Optional | `0` (no limit) | Absolute limit from sign-in, enforced on every request and refresh. If set, must be `>= TTL`. |
+| `GraceWindow` | `*time.Duration` | Optional | `5s` | Window in which requests racing to refresh the same token all succeed: the first rotates it, the others authenticate as the rotated session without new cookies. `nil` (the zero value; leave the field out) means "use the default"; a non-nil pointer is used exactly as given, including `goauth.Duration(0)` to turn it off. Set it with `goauth.Duration(...)`, since Go cannot take the address of a duration literal directly. |
 | `TouchDebounce` | `*time.Duration` | Optional | `5m` | Minimum interval between `last_active_at` writes. Same `nil`-vs-pointer rule as `GraceWindow`; `goauth.Duration(0)` writes on every authenticated request. |
+
+**How the lifetimes combine.** When a session token expires, the next authenticated
+request renews it transparently with the refresh cookie, even though the browser
+has already dropped the expired session cookie. Renewal requires activity within
+`IdleTTL` and a refresh deadline (`RefreshTokenTTL` after sign-in) that has not
+passed. A session therefore lasts at most `RefreshTokenTTL` plus one `TTL` after
+sign-in, or `MaxLifetime` when that is shorter. With the defaults, where both are
+30 days, the refresh deadline passes when the first token expires: sessions end 30
+days after sign-in, or after 7 idle days, unless the client calls `POST /auth/refresh`
+earlier. Set a shorter `TTL` (and `IdleTTL`, which
+must not exceed it) to rotate tokens more often within the same refresh deadline.
 
 `GraceWindow` and `TouchDebounce` are pointers specifically so "left unset" and "explicitly zero" cannot collide. With a plain `time.Duration` field, `GraceWindow: 0` and simply not mentioning `GraceWindow` at all are the same struct, so one of the two meanings would always win by accident. A `*time.Duration` field can be `nil` (unset, uses the default) or point at `0` (off) as two different values.
 
 **Expected errors**
 
-- `session_ttl must be positive`
-- `session_idle_ttl must be positive`
-- `session_idle_ttl must not exceed session_ttl`
-- `refresh_token_ttl must be positive`
-- `refresh_token_ttl must not be less than session_ttl`
-- `session token_ttl must be positive`: only reachable via an explicit negative value; an omitted one defaults to `1h`.
-- `session grace_window must not be negative (use goauth.Duration(0) to turn it off)`: a negative duration was passed.
-- `session touch_debounce must not be negative (use goauth.Duration(0) to turn it off)`: same.
-- `session max_lifetime must not be negative (0 = no limit)`
-- `session max_lifetime must not be less than session_ttl`: only checked when `MaxLifetime` is set above zero.
+- `Session.TTL: must be positive`
+- `Session.IdleTTL: must be positive`
+- `Session.IdleTTL: must not exceed Session.TTL`
+- `Session.RefreshTokenTTL: must be positive`
+- `Session.RefreshTokenTTL: must not be less than Session.TTL`
+- `Session.TokenTTL: must be positive`: only reachable via an explicit negative value; an omitted one defaults to `1h`.
+- `Session.GraceWindow: must not be negative (use goauth.Duration(0) to turn it off)`: a negative duration was passed.
+- `Session.TouchDebounce: must not be negative (use goauth.Duration(0) to turn it off)`: same.
+- `Session.MaxLifetime: must not be negative (0 means no limit)`
+- `Session.MaxLifetime: must not be less than Session.TTL`: only checked when `MaxLifetime` is set above zero.
 
 ### `WithTwoFactor`: Optional
 
@@ -497,7 +761,7 @@ also require session assurance for their library administrative actions.
 
 **Expected errors**
 
-- `two_factor: code_ttl must be positive`: only reachable via an explicit negative value; an omitted one defaults to `5m`.
+- `TwoFactor.CodeTTL: must be positive`: only reachable via an explicit negative value; an omitted one defaults to `5m`.
 
 ## Passwords and security
 
@@ -536,8 +800,8 @@ goauth.WithSecurity(goauth.SecurityConfig{AllowEmailChange: true})
 ```
 
 `AllowEmailChange` defaults to false. Enabling requires a configured mailer and mounts
-four authenticated email-change routes. The `Services().Email` capability is
-nil when disabled; facade calls return `email_change_disabled`.
+four authenticated email-change routes. When disabled, `Services().Email` and
+`Account(actor).Email` return `email_change_disabled` from every call.
 
 Include this field alongside your other settings in the same `WithSecurity`
 call. Each call replaces the whole `SecurityConfig` section.
@@ -705,7 +969,7 @@ Rotate without downtime in phases:
 
 1. Deploy the old `CurrentVersion` everywhere with both the old and next keys in `Keys`.
 2. After every instance has the next key, deploy the next `CurrentVersion` while retaining both keys. Successful logins upgrade old rows lazily.
-3. Remove the old key only after no database row references its version. `New()` queries the distinct stored versions whenever a keyring is configured and refuses startup if any referenced version is missing. Its database ping and this query share a 10-second startup deadline.
+3. Remove the old key only after no database row references its version. `New()` queries the distinct stored versions whenever a keyring is configured and refuses startup if any referenced version is missing. Its database ping and this query share the configurable startup deadline (default 10 seconds).
 
 Preloading is supported even before first opt-in: use `CurrentVersion: 0` with future keys. During a rolling deployment an older node can verify a row written with a preloaded newer version. Login rehash skips that row, while password change and reset continue hashing at the stored higher version. If the higher key was not preloaded, change/reset fail closed rather than writing the older current version. All three replacement paths use the same hash-and-version compare-and-swap, and the database independently rejects a lower new version. A lost race returns `password_update_conflict` for change/reset. Reset atomically claims its still-valid token, replaces the password, and deletes all sessions in one database transaction; change-password atomically combines its password replacement with its configured session revocation. Derivation is deterministic, so there is no password rotation-timestamp field; all instances only need the same version-to-secret mapping.
 
@@ -713,9 +977,9 @@ Never replace a secret in place under the same version. Add a new version instea
 
 **Expected errors**
 
-- `password_pepper: current version N has no configured key`: the active version is missing, commonly because a map entry was omitted.
-- `password_pepper: key version N must be at least 32 bytes`: an empty or short environment value was supplied. This fails during `NewConfig`, and `New()` revalidates after cloning; there is no runtime fallback to unpeppered hashing.
-- `password_pepper: key version 0 is reserved for unpeppered passwords`: use `CurrentVersion: 0`, not a key at index zero, to keep new writes unpeppered.
+- `PasswordHashing.Pepper.CurrentVersion: version N has no key in PasswordHashing.Pepper.Keys`: the active version is missing, commonly because a map entry was omitted.
+- `PasswordHashing.Pepper.Keys[N]: key version N must be at least 32 bytes`: an empty or short environment value was supplied. This fails during `NewConfig`, and `New()` revalidates after cloning; there is no runtime fallback to unpeppered hashing.
+- `PasswordHashing.Pepper.Keys[0]: version 0 is reserved for unpeppered passwords`: use `CurrentVersion: 0`, not a key at index zero, to keep new writes unpeppered.
 - `database contains password pepper versions with no configured key`: startup found a stored version the configured keyring cannot verify.
 
 ## Request protection
@@ -777,10 +1041,12 @@ goauth.WithRateLimitRoute("POST /auth/login", ratelimit.Rate{
 
 **Expected errors** (only reachable when `Enabled: true`)
 
-- `rate_limit: route "..." requests must be positive, got N` / `... window must be positive, got ...`: from `Default` or any entry in `Routes`. A `Routes` entry may be exactly `0` (the per-route opt-out); `Default` may not.
-- `rate_limit: ipv6_subnet must be between 1 and 128, got N`.
-- `rate_limit: trusted_ips contains invalid IP/CIDR "..."`.
-- `rate_limit: ip_address_header is set but trusted_ips is empty - client-supplied header can be spoofed to bypass rate limiting`: call `WithTrustedIPs` alongside `WithIPAddressHeader`.
+- `RateLimit.Default.Requests: must be positive, got N` / `RateLimit.Default.Window: must be positive, got ...`, or the same messages under `RateLimit.Routes` for a route entry. A `Routes` entry may be exactly `0` (the per-route opt-out); `Default` may not.
+- `RateLimit.Routes: contains an invalid or conflicting ServeMux pattern` (and the same under `RateLimit.DisabledRoutes`).
+- `RateLimit.Routes["POST /auth/logn"]: matches no rate-limited go-auth route (did you mean "POST /auth/login"?)` for a pattern under `/auth/` or `/admin/` a few edits from a go-auth route, or `RateLimit.DisabledRoutes[N]: "POST /auth/logn" matches no ...` for an exemption. Patterns not close to a go-auth route are treated as application routes and accepted. Naming a go-auth route that has no rate limiter reports `names a go-auth route without a rate limiter, so the entry never applies`. The submitted pattern is quoted and truncated to 120 bytes. See [rate matching](./guides/rate-limiting.mdx#how-a-request-is-matched-to-a-limit).
+- `RateLimit.IPv6Subnet: must be between 1 and 128, got N`.
+- `RateLimit.TrustedIPs[N]: is not a valid IP address or CIDR`.
+- `RateLimit.IPAddressHeader: requires RateLimit.TrustedIPs; without trusted proxies any client can spoof the header to bypass rate limiting`: call `WithTrustedIPs` alongside `WithIPAddressHeader`.
 
 Route keys and exemptions use Go ServeMux patterns: `POST /widgets/{id}`, `GET /files/{rest...}`, and methodless paths for all methods. Invalid or ambiguous patterns fail configuration validation. Replace old `*` globs with named parameters and rename `DisabledPaths` to `DisabledRoutes`. See [rate matching](./guides/rate-limiting.mdx#how-a-request-is-matched-to-a-limit).
 
@@ -806,8 +1072,8 @@ goauth.WithOrganizations(goauth.OrganizationConfig{
 
 **Expected errors** (only reachable when `Enable: true`)
 
-- `organizations.max_orgs_per_user must be between 0 and 100 (0 = default 100)`.
-- `organizations.invite_ttl must be positive`: only reachable via an explicit negative value.
+- `Organizations.MaxOrgsPerUser: must be between 0 and 100 (0 selects the default of 100)`.
+- `Organizations.InviteTTL: must be positive`: only reachable via an explicit negative value.
 
 ### `WithAppPermissions`: Optional
 
@@ -816,20 +1082,24 @@ goauth.WithAppPermissions(goauth.AppPermissionsConfig{
     Enable:               true,
     EnableManagementHTTP: true,
     DefaultRoleSlug:      "user",
+    Permissions: []permission.AppPermission{
+        permission.App("app.projects.read", "Read projects", "View projects").DefaultFor(permission.AppUser),
+    },
 })
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
 | `Enable` | `false` | Use one SQL app role per account and current permission checks for library administrative actions. |
-| `EnableManagementHTTP` | `false` | Mount role/permission/catalog management endpoints; requires `Enable:true`. |
+| `EnableManagementHTTP` | `false` | Mount role/permission-list/catalog-read and role-management endpoints; requires `Enable:true`. |
 | `DefaultRoleSlug` | `"user"` | Enabled non-admin role for new accounts; lowercase identifier of 1–80 characters. |
+| `Permissions` | empty | `[]permission.AppPermission` declarations. Validated in `AppPermissions.Permissions`; app built-ins are merged internally. |
 
 The default slug starts with a letter and then permits letters, digits and
 hyphens; `admin` is forbidden. Startup validates its syntax without querying
 role records. Account creation resolves the role in its transaction and fails
 if authorization is uninitialized or that role is absent/disabled. There is no
-startup initialization or automatic permission seeding. See the
+startup administrator initialization. Permission definitions synchronize automatically. See the
 [app permission guide](./guides/app-permissions.mdx) for bootstrap and delegation.
 
 ### `WithOrgPermissions`: Optional
@@ -838,22 +1108,39 @@ startup initialization or automatic permission seeding. See the
 goauth.WithOrgPermissions(goauth.OrgPermissionsConfig{
     Enable:               true,
     EnableManagementHTTP: true,
+    Permissions: []permission.OrgPermission{
+        permission.Org("org.projects.read", "Read projects", "View projects").DefaultFor(permission.OrgMember),
+    },
 })
 ```
 
 Both flags default to false. `Enable` requires `OrganizationConfig.Enable`.
-`EnableManagementHTTP` mounts initialization, catalog, permission, role, grant and
+`EnableManagementHTTP` mounts initialization, catalog-read, permission-list, role, grant and
 assignment endpoints and requires `Enable`. The Go capability and self-access
 route are available with `Enable` alone. App permissions are configured separately.
 Disabling enforcement preserves assignments; subsequent fixed-role changes still
 reset affected assignments to their selected built-in roles before re-enabling.
 
-Validation errors are `org_permissions: requires organizations` and
-`org_permissions: management HTTP requires Enable`. Apply migration revision 2
-before enabling; startup creates no authorization records. New organizations
+Validation errors are `OrgPermissions.Enable: requires Organizations.Enable` and
+`OrgPermissions.EnableManagementHTTP: requires OrgPermissions.Enable`. Apply migration revision 2
+before enabling on historical releases; this redesign requires revision 6. Startup synchronizes definitions without initializing privileged identities. New organizations
 initialize protected roles in their creation transaction. Existing organizations
 require owner-authorized `InitializeOrgPermissions` before permission-protected
 operations. See the [org permission guide](./guides/org-permissions.mdx).
+
+`OrgPermissionsConfig.Permissions` accepts only `[]permission.OrgPermission`; app declarations belong in `AppPermissionsConfig.Permissions` as `[]permission.AppPermission`. `permission.App` and `permission.Org` return those distinct types. Scope comes from the enclosing config; declarations have no writable `Scope` field. Passing one scope's value into the other scope's slice is a compile error, including explicit conversion between the types.
+
+Import `github.com/nazimdjebloun/go-auth/permission`. Each declaration contains key, name and description plus optional one-line `.DefaultFor(...)`. App declarations take a `permission.AppDefaultRole`, `permission.AppUser`; org declarations take a `permission.OrgDefaultRole`, `permission.OrgAdmin` or `permission.OrgMember`. Passing a role from the other scope is a compile error. An unknown role written as a string, such as `DefaultFor("org:owner")`, fails the corresponding section's validation, together with duplicate keys, reserved prefixes, invalid key format and invalid metadata. Both sections validate declarations even when enforcement is disabled. App/org keys are separate identities; key prefixes do not select scope, and the same key can appear in both sections. Whole-section replacement through the existing options replaces that scope's declarations too; it does not append or affect the other scope. Config snapshots declaration/default slices and revalidates them in `New`.
+
+All built-ins use the same mechanism and synchronize automatically. Sync owns name/description and preserves IDs, grants and operational enabled state. New organizations use current code defaults. Adding/removing `DefaultFor` affects future orgs; existing roles change only at the permission row's first insertion. The default tables retain insertion receipts solely for diagnostics. Explicit grants may be revoked without startup restoring them. No default-role template feature exists. `SyncPermissions(ctx)` uses the same configured catalog; startup shares the configurable construction deadline (default ten seconds). At boot, a persisted fingerprint skips mutation locks/writes for unchanged catalogs; changed catalogs recheck it under lock. Explicit `SyncPermissions(ctx, cfg)` and `auth.SyncPermissions(ctx)` always reconcile, bypassing this shortcut. Startup warns about late defaults and declared definitions that remain disabled. See the app/org guides for role boundaries and migration instructions for shared-definition conflicts.
+
+`New` captures the validated catalog for the instance. With the relevant feature
+enabled in browser mode, `Auth` permission route helpers panic during setup for
+a scope/key absent from that catalog, including malformed/zero/unknown reserved
+keys. Changing the original config later cannot register a key on that instance.
+This in-memory check inspects no SQL state and grants no access. Disabled
+capabilities and service-only HTTP retain their existing denial behavior.
+See [permission guard setup](./guides/application-routes.mdx#permission-guard-setup).
 
 ## Operations and customization
 
@@ -938,9 +1225,9 @@ goauth.WithMaintenance(goauth.MaintenanceConfig{
 | `Logger` | `slog.Default()` | Cleanup diagnostics. |
 
 Zero tuning values select these defaults; they do not disable a limit. Negative
-values are rejected even when `Disable` is true, with `maintenance interval must
-not be negative`, `maintenance batch_size must not be negative`, `maintenance
-grace must not be negative`, or `maintenance timeout must not be negative`.
+values are rejected even when `Disable` is true, with `Maintenance.Interval: must
+not be negative` and the same message under `Maintenance.BatchSize`,
+`Maintenance.Grace` or `Maintenance.Timeout`.
 `Auth.Close` stops the worker.
 
 ### Custom email templates
@@ -1042,3 +1329,25 @@ func (t *myTemplates) Render(data port.TemplateData) (port.TemplateResult, error
 ## Redis integration
 
 `WithRedis(RedisConfig)` enables session/token snapshots and shared rate-limit/2FA notification counters. Clients remain caller-owned; SQL remains authoritative. See [Redis configuration](./guides/redis.mdx#configuration) for capability switches, deadlines, TTLs, startup checks and ownership.
+
+For initial provisioning that exceeds the configured constructor budget, use the package function `goauth.SyncPermissions(ctx, cfg)` with a longer context **before** `New(ctx, cfg)`. It validates the same declarations, checks the already-migrated schema, opens/closes only owned SQL resources, and starts no workers or HTTP. `auth.SyncPermissions(ctx)` remains available on an existing instance. Access-response management revisions do not cover catalog sync or direct operational SQL changes and must not be used as a complete cache cursor.
+
+
+### `WithStartupTimeout`: Construction deadline
+
+```go
+goauth.WithStartupTimeout(30 * time.Second)
+```
+
+Bounds SQL connectivity/schema checks, Redis construction, service startup and permission sync together. The context passed to `New(ctx, cfg)` bounds the same work, and startup ends at whichever comes first: that context's deadline or cancellation, or this timeout. The hint below appears only when this timeout fires. Zero selects the default 10 seconds; negative durations fail configuration validation. A timeout rolls back an incomplete catalog transaction, closes owned startup resources and includes an actionable `goauth.SyncPermissions(ctx, cfg)` pre-provisioning hint. The standalone function uses its caller's context instead of this constructor deadline.
+
+`Config.Describe()` and `Auth.Describe()` expose detached `appPermissions` and `orgPermissions` sections, each with developer `permissions` (`key`, `name`, `description`, `defaultFor`) and effective enablement/management flags. The app section also reports `defaultRoleSlug`; `startupTimeout` reports the resolved constructor deadline. Internal built-ins are not configuration entries and are omitted from these declaration lists.
+
+`WithStartupTimeout(timeout time.Duration) Option` is a single top-level option in
+`config_app.go`, alongside application settings. Its default is `10 * time.Second`;
+zero selects that default and negative durations fail validation. It is not part
+of either permissions configuration. The catalog fingerprint includes the library
+release version, both internal built-in catalogs and developer declarations with
+metadata and `DefaultFor`; upgrading the library therefore reconciles new built-ins
+even when application declarations are unchanged. Manual SQL deletion is diagnosed
+but not repaired at boot on an unchanged fingerprint; explicit `SyncPermissions(ctx, cfg)` repairs missing rows without fingerprint invalidation. See the permission guides.

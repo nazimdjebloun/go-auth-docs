@@ -7,15 +7,17 @@ icon: "ShieldUser"
 # Admin
 
 This guide's fixed `admin`/`user` role examples apply when app permissions are disabled.
-With `WithAppPermissions` enabled, app administrative operations can be
-delegated individually to custom roles through installed library keys;
-organization oversight and catalog provisioning remain protected-admin-only.
+With `WithAppPermissions` enabled, custom roles can receive individual app
+administrative permissions, subject to delegation limits. Built-in permissions
+synchronize automatically, and application code declares business permissions.
+Administrators manage role grants. Platform-wide organization oversight remains
+restricted to the protected administrator.
 See the [app permission guide](./app-permissions.mdx) for bootstrap, enabled-mode
 role payloads/filters, direct service calls and current MFA enforcement.
 
 Normal authentication runs first. Missing/expired sessions fail as usual;
 authorization denial returns `403 forbidden`, and missing required second-factor
-assurance returns `403 two_factor_required`. `Auth.RequireAdmin` always requires
+assurance returns `403 two_factor_required`. The `goauth.Admin()` route guard always requires
 the protected administrator, even when other routes permit delegated operators.
 
 One distinction that applies to every admin route: `user_not_found` (404) is returned only when the target user genuinely does not exist. If the database read for the target user fails instead — an outage, a canceled context — the route answers `internal_error` (500) and logs the cause server-side, so a temporary backend problem is never reported as a missing user. The same rule covers the middleware: session validation or transparent-refresh failures due to backend trouble produce `internal_error`, never `401 unauthorized` — see [Error handling](../error-handling.mdx#general).
@@ -42,8 +44,10 @@ Custom roles with delegated administrative permissions follow user MFA settings.
 
 The standalone CLI does not load your application's `Config`, so it writes this bootstrap password as an unpeppered bcrypt row (`password_pepper_version = NULL`). In an application with versioned password peppering enabled, the first successful admin password check verifies that explicit legacy format and upgrades the row through the normal guarded rehash-on-login path before issuing the 2FA challenge or session. Until that first login, the bootstrap row has bcrypt protection but not the optional pepper layer.
 
+Run it from your application's module after adding the CLI as a tool with `go get -tool github.com/nazimdjebloun/go-auth/cmd/goauth` (see [the goauth CLI](../installation.mdx#the-goauth-cli)):
+
 ```bash
-go run github.com/nazimdjebloun/go-auth/cmd/goauth seed-admin \
+go tool goauth seed-admin \
   --driver postgres --dsn "$DATABASE_URL" --env prod \
   --smtp-host smtp.example.com --smtp-from auth@example.com
 ```
@@ -64,7 +68,7 @@ That email is fixed HTML-and-text content with no app name, links, or configurab
 **`--env dev` with no SMTP flags/env set** uses a log-only mailer instead of real SMTP — the same [`LogMailer`](../configuration.mdx#withmailer--withemail--withtemplates-required-unless-every-email-feature-is-off) `NewConfig` defaults to automatically in `EnvironmentDev`. The "verification email" is written to the command's log output instead of actually sent, so local bootstrapping needs no SMTP setup at all:
 
 ```bash
-go run github.com/nazimdjebloun/go-auth/cmd/goauth seed-admin \
+go tool goauth seed-admin \
   --driver sqlite --dsn ./dev.db --env dev
 ```
 
@@ -163,7 +167,7 @@ if err != nil {
 if result.RequiresTwoFactor {
     // Retain result.TwoFactorChallenge and securely bind result.BindingToken()
     // to this client before accepting its emailed code.
-    verified, err := auth.Services().TwoFactor.Verify(ctx, api.TwoFactorVerifyInput{
+    verified, err := auth.Services().TwoFactor.Verify(ctx, api.VerifyTwoFactorInput{
         ChallengeID: result.TwoFactorChallenge, BindingToken: result.BindingToken(), Code: code,
         IP: r.RemoteAddr, UserAgent: r.UserAgent(),
     })
@@ -171,10 +175,14 @@ if result.RequiresTwoFactor {
         // handle the error and stop before setting session cookies
         return
     }
-    auth.SetSessionCookies(w, verified.SessionToken, verified.RefreshToken)
+    if err := auth.SetSessionCookies(w, r, verified); err != nil {
+        // handle the error
+    }
 } else {
     // Admin 2FA opted out and no global/per-user requirement applies.
-    auth.SetSessionCookies(w, result.SessionToken, result.RefreshToken)
+    if err := auth.SetSessionCookies(w, r, result); err != nil {
+        // handle the error
+    }
 }
 ```
 
@@ -311,7 +319,7 @@ const { count } = await apiRequest("GET", "/admin/users/count?role=user");
 
 ---
 
-### Get user detail — `GET /admin/users/{id}`
+### Get user detail — `GET /admin/users/{userID}`
 
 Bundles the user record with their active session count, whether they can sign in with a password, and linked OAuth provider accounts — one call instead of several.
 
@@ -368,7 +376,7 @@ const detail = await apiRequest("GET", `/admin/users/${userId}`);
 
 ### Create a user — `POST /admin/users`
 
-Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login. Password authentication must be enabled; otherwise this password-based account-creation operation returns `405 method_disabled`.
+Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login. Password authentication must be enabled; otherwise this password-based account-creation operation returns `503 method_disabled`.
 
 **Request body**
 
@@ -433,7 +441,7 @@ const user = await apiRequest("POST", "/admin/users", {
 
 ---
 
-### Change a user's role — `PATCH /admin/users/{id}/role`
+### Change a user's role — `PATCH /admin/users/{userID}/role`
 
 **Request body**: `{ "role": "admin" }` — must be exactly `"user"` or `"admin"`.
 
@@ -486,7 +494,7 @@ await apiRequest("PATCH", `/admin/users/${userId}/role`, { role: "admin" });
 
 ---
 
-### Ban / unban a user — `PATCH /admin/users/{id}/ban`, `PATCH /admin/users/{id}/unban`
+### Ban / unban a user — `PATCH /admin/users/{userID}/ban`, `PATCH /admin/users/{userID}/unban`
 
 Banning revokes every one of that user's sessions immediately, in the same request — a banned user can't keep using an already-open tab. `AuthService.ValidateSession` also checks `IsBanned` on every request going forward, so even a session created *after* the ban (there isn't one, since sessions are revoked) or a stale in-memory session on the client would still be rejected server-side.
 
@@ -531,7 +539,7 @@ await apiRequest("PATCH", `/admin/users/${userId}/ban`);
 
 ---
 
-### Delete a user — `DELETE /admin/users/{id}`
+### Delete a user — `DELETE /admin/users/{userID}`
 
 Revokes all their sessions, then deletes the row. Irreversible.
 
@@ -577,7 +585,7 @@ await apiRequest("DELETE", `/admin/users/${userId}`);
 
 Same session shape and semantics as [Sessions](./sessions.mdx), just scoped to any user by ID instead of "yourself."
 
-### List a user's sessions — `GET /admin/users/{id}/sessions`
+### List a user's sessions — `GET /admin/users/{userID}/sessions`
 
 Query: `offset`, `limit` (default `20`, max `100`).
 
@@ -613,7 +621,7 @@ const { sessions, total } = await apiRequest("GET", `/admin/users/${userId}/sess
 
 ---
 
-### Revoke one / all of a user's sessions — `DELETE /admin/users/{id}/sessions/{sessionId}`, `DELETE /admin/users/{id}/sessions`
+### Revoke one / all of a user's sessions — `DELETE /admin/users/{userID}/sessions/{sessionID}`, `DELETE /admin/users/{userID}/sessions`
 
 **Errors** (single-session route)
 
@@ -645,10 +653,10 @@ curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/users/b3
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Admin.RevokeUserSession(ctx, api.RevokeUserSessionInput{
+err := auth.Services().Admin.RevokeUserSession(ctx, api.AdminRevokeUserSessionInput{
     UserID: userID, SessionID: sessionID, ActorID: adminID,
 })
-err  = auth.Services().Admin.RevokeUserSessions(ctx, api.RevokeUserSessionsInput{
+err  = auth.Services().Admin.RevokeUserSessions(ctx, api.AdminRevokeUserSessionsInput{
     UserID: userID, ActorID: adminID,
 }) // all of them
 ```
@@ -848,7 +856,7 @@ curl -H "X-GoAuth-Session: admin" "https://api.myapp.com/admin/stats/registratio
 #### Programmatic (Go)
 
 ```go
-counts, err := auth.Services().Admin.GetRegistrationTrend(ctx, api.StatsRangeInput{
+counts, err := auth.Services().Admin.GetRegistrationTrend(ctx, api.GetRegistrationTrendInput{
     ActorID: adminID, From: from, To: to,
 })
 ```
@@ -893,11 +901,11 @@ curl -H "X-GoAuth-Session: admin" "https://api.myapp.com/admin/stats/logins?from
 
 ```go
 // Global
-counts, err := auth.Services().Admin.GetLoginActivity(ctx, api.LoginActivityInput{
+counts, err := auth.Services().Admin.GetLoginActivity(ctx, api.GetLoginActivityInput{
     ActorID: adminID, From: from, To: to,
 })
 // One user
-counts, err = auth.Services().Admin.GetLoginActivity(ctx, api.LoginActivityInput{
+counts, err = auth.Services().Admin.GetLoginActivity(ctx, api.GetLoginActivityInput{
     ActorID: adminID, UserID: &userID, From: from, To: to,
 })
 ```
@@ -916,7 +924,7 @@ const { logins } = await apiRequest(
 
 ## Organizations — requires `WithOrganizations`
 
-Platform-admin oversight of organizations: list any org, view one regardless of the caller's own membership in it, and force a mutation an org's own owner/admin couldn't otherwise trigger from outside it. These call `auth.Services().Org`. That field is `nil` when organizations are disabled, and the routes below are not mounted.
+Platform-admin oversight of organizations: list any org, view one regardless of the caller's own membership in it, and force a mutation an org's own owner/admin couldn't otherwise trigger from outside it. These call `auth.Services().AdminOrg`. That field is `nil` when organizations are disabled, and the routes below are not mounted.
 
 <Callout type="info" title="Every mutation here publishes its own admin.org.* audit event">
   Distinct from the `organization.*` events the org's own owner/admin would publish for the same action — see [Audit Logs](./audit-logs.mdx) for the full list and why the distinction matters. `admin.org.deleted` also snapshots the org's `name`/`slug` into the event's metadata, since the `organizations` row is hard-deleted and nothing else could resolve `orgId` back to a name afterward.
@@ -941,7 +949,7 @@ curl -H "X-GoAuth-Session: admin" "https://api.myapp.com/admin/orgs?search=acme"
 
 ```go
 search := "acme"
-result, err := auth.Services().Org.AdminListOrgs(ctx, api.AdminListOrgsInput{
+result, err := auth.Services().AdminOrg.AdminListOrgs(ctx, api.AdminListOrgsInput{
     ActorID: adminID,
     Search:  &search,
 })
@@ -964,7 +972,7 @@ Total for [List organizations](#list-organizations--get-adminorgs), split out fo
 **Response**: `{ "count": 42 }`
 
 ```go
-n, err := auth.Services().Org.CountOrgs(ctx, api.AdminListOrgsInput{
+n, err := auth.Services().AdminOrg.CountOrgs(ctx, api.AdminListOrgsInput{
     ActorID: adminID, Search: &search,
 })
 ```
@@ -991,7 +999,7 @@ curl -H "X-GoAuth-Session: admin" https://api.myapp.com/admin/orgs/org-123 \
 #### Programmatic (Go)
 
 ```go
-org, err := auth.Services().Org.AdminGetOrg(ctx, api.AdminGetOrgInput{
+org, err := auth.Services().AdminOrg.AdminGetOrg(ctx, api.AdminGetOrgInput{
     OrgID: "org-123", ActorID: adminID,
 })
 ```
@@ -1008,7 +1016,7 @@ const org = await apiRequest("GET", "/admin/orgs/org-123");
 
 ### List an organization's members — `GET /admin/orgs/{orgID}/members`
 
-Same query params as the self-service `GET /auth/orgs/{orgID}/members` (see [Organizations](./organizations.mdx)), but bypasses the membership check that endpoint applies — the caller doesn't need to be a member of `orgID`. Publishes `admin.org.viewed`. The response carries no total — use `GET /admin/orgs/{orgID}/members/count` below.
+Same query params as the self-service `GET /auth/orgs/{orgID}/members` (see [Organizations](./organizations.mdx)), but bypasses the membership check that endpoint applies — the caller doesn't need to be a member of `orgID`. Each member's `user` is the full account (`domain.User`), where the self-service list shows fellow members only `id`, `email` and `name`; in Go the result is `*api.AdminListOrgMembersResult`. Publishes `admin.org.viewed`. The response carries no total — use `GET /admin/orgs/{orgID}/members/count` below.
 
 #### curl
 
@@ -1022,7 +1030,7 @@ curl -H "X-GoAuth-Session: admin" https://api.myapp.com/admin/orgs/org-123/membe
 #### Programmatic (Go)
 
 ```go
-result, err := auth.Services().Org.AdminListOrgMembers(ctx, api.AdminListOrgMembersInput{
+result, err := auth.Services().AdminOrg.AdminListOrgMembers(ctx, api.AdminListOrgMembersInput{
     OrgID: "org-123", ActorID: adminID,
 })
 ```
@@ -1044,7 +1052,7 @@ Total for the list above. Accepts `role` and `search`; ignores pagination and va
 **Response**: `{ "count": 12 }`
 
 ```go
-n, err := auth.Services().Org.AdminCountOrgMembers(ctx, api.AdminListOrgMembersInput{
+n, err := auth.Services().AdminOrg.AdminCountOrgMembers(ctx, api.AdminListOrgMembersInput{
     OrgID: "org-123", ActorID: adminID,
 })
 ```
@@ -1055,16 +1063,16 @@ const { count } = await apiRequest("GET", "/admin/orgs/org-123/members/count");
 
 ---
 
-### List a user's organizations — `GET /admin/users/{id}/orgs`
+### List a user's organizations — `GET /admin/users/{userID}/orgs`
 
-Every org `{id}` belongs to, filterable by the membership role. The self-service `GET /auth/orgs` only ever reads the *caller's* memberships; this reads someone else's, so it requires a platform admin. Responds 404 if `{id}` doesn't exist. Does **not** publish an audit event — it returns org metadata the admin can already list.
+Every org `{userID}` belongs to, filterable by the membership role. The self-service `GET /auth/orgs` only ever reads the *caller's* memberships; this reads someone else's, so it requires a platform admin. Responds 404 if `{userID}` doesn't exist. Does **not** publish an audit event — it returns org metadata the admin can already list.
 
 **Query params**: `search` (org name or slug), `role` (`owner`, `admin` or `member` — any other value is a 400, as on [every org listing](./organizations.mdx#list-your-orgs--get-authorgs)), `orderBy` (`name` default, `created_at`, `member_count`), `orderDirection` (`asc` default, `desc`), `offset`, `limit` (default 20, capped at 100; `limit=0` means unlimited, as on the other list endpoints).
 
-**Response**: `{ "orgs": [...], "limit": 20, "offset": 0 }` — no total; use `GET /admin/users/{id}/orgs/count` below.
+**Response**: `{ "orgs": [...], "limit": 20, "offset": 0 }` — no total; use `GET /admin/users/{userID}/orgs/count` below.
 
 <Callout type="info" title="The role filter is what makes this an offboarding tool">
-  `role=owner` answers the question you actually have before deleting an account: *which orgs would this leave ownerless?* `DELETE /admin/users/{id}` won't tell you, and `cannot_remove_last_owner` only surfaces the problem one org at a time, after you've already started. Check this first, hand ownership over with `PATCH /admin/orgs/{orgID}/members/{userID}/role`, then delete.
+  `role=owner` answers the question you actually have before deleting an account: *which orgs would this leave ownerless?* `DELETE /admin/users/{userID}` won't tell you, and `cannot_remove_last_owner` only surfaces the problem one org at a time, after you've already started. Check this first, hand ownership over with `PATCH /admin/orgs/{orgID}/members/{userID}/role`, then delete.
 </Callout>
 
 #### curl
@@ -1080,7 +1088,7 @@ curl -H "X-GoAuth-Session: admin" "https://api.myapp.com/admin/users/user-123/or
 
 ```go
 role := domain.OrgRoleOwner
-result, err := auth.Services().Org.AdminListUserOrgs(ctx, api.AdminListUserOrgsInput{
+result, err := auth.Services().AdminOrg.AdminListUserOrgs(ctx, api.AdminListUserOrgsInput{
     ActorID: adminID, UserID: "user-123", Role: &role,
 })
 // result.Orgs, result.Limit, result.Offset
@@ -1098,14 +1106,14 @@ const { orgs } = await apiRequest("GET", "/admin/users/user-123/orgs?role=owner"
 
 ---
 
-### Count a user's organizations — `GET /admin/users/{id}/orgs/count`
+### Count a user's organizations — `GET /admin/users/{userID}/orgs/count`
 
 Total for the list above. Accepts `search` and `role`; ignores pagination and validates then ignores ordering.
 
 **Response**: `{ "count": 3 }`
 
 ```go
-n, err := auth.Services().Org.AdminCountUserOrgs(ctx, api.AdminListUserOrgsInput{
+n, err := auth.Services().AdminOrg.AdminCountUserOrgs(ctx, api.AdminListUserOrgsInput{
     ActorID: adminID, UserID: "user-123",
 })
 ```
@@ -1139,7 +1147,7 @@ curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/orgs/org-1
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Org.AdminAddMember(ctx, api.AdminAddMemberInput{
+err := auth.Services().AdminOrg.AdminAddMember(ctx, api.AdminAddMemberInput{
     OrgID: "org-123", UserID: "b3f1...", Role: domain.OrgRoleOwner, ActorID: adminID,
 })
 ```
@@ -1176,7 +1184,7 @@ curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/orgs/org
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Org.AdminDeleteOrg(ctx, api.AdminOrgActionInput{
+err := auth.Services().AdminOrg.AdminDeleteOrg(ctx, api.AdminOrgActionInput{
     OrgID: "org-123", ActorID: adminID,
 })
 ```
@@ -1220,11 +1228,11 @@ curl -H "X-GoAuth-Session: admin" -X PATCH https://api.myapp.com/admin/orgs/org-
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Org.AdminRemoveMember(ctx, api.AdminRemoveMemberInput{
+err := auth.Services().AdminOrg.AdminRemoveMember(ctx, api.AdminRemoveMemberInput{
     OrgID: "org-123", UserID: "b3f1...", ActorID: adminID,
 })
 
-err = auth.Services().Org.AdminUpdateMemberRole(ctx, api.AdminUpdateMemberRoleInput{
+err = auth.Services().AdminOrg.AdminUpdateMemberRole(ctx, api.AdminUpdateMemberRoleInput{
     OrgID: "org-123", UserID: "b3f1...", NewRole: domain.OrgRoleOwner, ActorID: adminID,
 })
 ```
@@ -1271,7 +1279,7 @@ The raw invite code is emailed directly to `email` — it's never included in th
 
 | Code | Status | Cause |
 |---|---|---|
-| `method_disabled` | 405 | `InviteSignup` is `false` |
+| `method_disabled` | 503 | `InviteSignup` is `false` |
 | `invalid_json` | 400 | Malformed body or invalid email |
 | `email_failed` | 500 | No mailer configured, or send failure |
 
@@ -1293,7 +1301,7 @@ curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/invites \
 #### Programmatic (Go)
 
 ```go
-invite, err := auth.Services().Invite.CreateInvite(ctx, api.CreateInviteInput{
+invite, err := auth.Services().AdminInvite.CreateInvite(ctx, api.CreateInviteInput{
     Email:   "ada@example.com",
     AdminID: adminID,
 })
@@ -1328,7 +1336,7 @@ curl -H "X-GoAuth-Session: admin" "https://api.myapp.com/admin/invites?status=pe
 #### Programmatic (Go)
 
 ```go
-invites, err := auth.Services().Invite.ListInvites(ctx, api.ListInvitesInput{
+invites, err := auth.Services().AdminInvite.ListInvites(ctx, api.ListInvitesInput{
     ActorID: adminID,
     Status:  "pending",
     Limit:   20,
@@ -1352,7 +1360,7 @@ Total for the list, on its own call (same rationale as [Count users](#count-user
 **Response** (`200 OK`): `{ "count": 42 }`
 
 ```go
-n, err := auth.Services().Invite.CountInvites(ctx, api.ListInvitesInput{ActorID: adminID, Status: "pending"})
+n, err := auth.Services().AdminInvite.CountInvites(ctx, api.ListInvitesInput{ActorID: adminID, Status: "pending"})
 ```
 
 ```ts
@@ -1361,7 +1369,7 @@ const { count } = await apiRequest("GET", "/admin/invites/count?status=pending")
 
 ---
 
-### Revoke an invite — `DELETE /admin/invites/{id}`
+### Revoke an invite — `DELETE /admin/invites/{inviteID}`
 
 Soft-cancels it — sets `status: "revoked"`. The row still exists, so it still shows up in [List invites](#list-invites--get-admininvites); an attempt to redeem it fails with `invite_already_used` instead of `invite_not_found`.
 
@@ -1383,7 +1391,7 @@ curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/invites/
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Invite.RevokeInvite(ctx, api.RevokeInviteInput{InviteID: inviteID, ActorID: adminID})
+err := auth.Services().AdminInvite.RevokeInvite(ctx, api.RevokeInviteInput{InviteID: inviteID, ActorID: adminID})
 ```
 
 ---
@@ -1396,7 +1404,7 @@ await apiRequest("DELETE", `/admin/invites/${inviteId}`);
 
 ---
 
-### Resend an invite — `POST /admin/invites/{id}/resend`
+### Resend an invite — `POST /admin/invites/{inviteID}/resend`
 
 Only pending or expired invites can be resent. Accepted/revoked invites and a lost code-rotation race return `invite_already_used` without sending email. Resend cannot undo revocation or acceptance.
 
@@ -1427,7 +1435,7 @@ curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/invites/9e
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Invite.ResendInviteEmail(ctx, api.ResendInviteEmailInput{InviteID: inviteID, ActorID: adminID})
+err := auth.Services().AdminInvite.ResendInviteEmail(ctx, api.ResendInviteEmailInput{InviteID: inviteID, ActorID: adminID})
 ```
 
 ---
@@ -1440,7 +1448,7 @@ await apiRequest("POST", `/admin/invites/${inviteId}/resend`);
 
 ---
 
-### Permanently delete an invite — `DELETE /admin/invites/{id}/hard`
+### Permanently delete an invite — `DELETE /admin/invites/{inviteID}/hard`
 
 Unlike revoke, this removes the row entirely — no trace left in [List invites](#list-invites--get-admininvites). Use revoke for the normal "this invite is no longer valid" case; reach for this only when the record itself shouldn't exist anymore (e.g. it was created for the wrong email).
 
@@ -1462,7 +1470,7 @@ curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/invites/
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Invite.HardDeleteInvite(ctx, api.HardDeleteInviteInput{InviteID: inviteID, ActorID: adminID})
+err := auth.Services().AdminInvite.HardDeleteInvite(ctx, api.HardDeleteInviteInput{InviteID: inviteID, ActorID: adminID})
 ```
 
 ---

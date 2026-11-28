@@ -50,7 +50,7 @@ Each method returns the matching endpoint response without reshaping errors. For
 // lib/session-errors.ts
 const errorMessages: Record<string, string> = {
   session_expired: "Your session has expired, please log in again",
-  unauthorized: "Not authenticated",
+  unauthorized: "Please sign in",
   session_not_found: "Session not found",
   invalid_input: "Invalid session IDs",
   invalid_refresh: "Refresh token is invalid or expired",
@@ -293,7 +293,7 @@ export function SessionListAll() {
 
 ## Revoke one session
 
-`DELETE /auth/sessions/{id}`
+`DELETE /auth/sessions/{sessionID}`
 
 ```tsx
 // components/revoke-session-button.tsx
@@ -541,7 +541,7 @@ export function RevokeAllSessions() {
 
 `POST /auth/refresh`
 
-Rotates both tokens. Usually handled transparently by the browser.
+Rotates both tokens. You rarely need it: once the session token expires, the API renews it transparently on the next authenticated request, as long as the refresh cookie is valid. Concurrent calls are safe; a call that races another refresh of the same token still succeeds without replacing its cookies.
 
 ```ts
 await sessionsApi.refresh();

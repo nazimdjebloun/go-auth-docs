@@ -6,6 +6,11 @@ icon: "MonitorSmartphone"
 
 # Sessions
 
+Self-service Go examples use an authenticated `api.Actor` named `actor`, obtained
+from `Auth.Authenticate` (its `.Actor`) or `middleware.Actor` after authentication.
+`Auth.Account(actor)` binds the target account and rechecks current access on
+each call. See [service capabilities](./service-capabilities.mdx).
+
 The self-service surface on top of the two-token session model: checking whether a request is authenticated, listing a user's own active sessions, and revoking them. For the token/cookie mechanics themselves (rotation, hashing, the grace window) see [Security concepts](../security.mdx) and the `sessions` table on [Schemas](../schemas.mdx#sessions). For an admin viewing or revoking *another* user's sessions, see [Admin](./admin.mdx#managing-a-users-sessions) — that's a different, role-gated surface and isn't covered here.
 
 The curl mutation examples use `jq` to read the mandatory CSRF bootstrap JSON. Keep the same cookie jar for bootstrap and the following request; the bootstrap is repeated after authentication changes.
@@ -28,28 +33,28 @@ goauth.WithSession(goauth.SessionConfig{
 
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `TTL` | `time.Duration` | Optional | `30d` | Absolute hard expiry — the `expiresAt` on every session in the [list responses](#listing-sessions) above. |
-| `IdleTTL` | `time.Duration` | Optional | `7d` | Timeout since last activity. Must not exceed `TTL`. |
-| `RefreshTokenTTL` | `time.Duration` | Optional | `30d` | Must not be less than `TTL`. Governs how long the transparent refresh described in [the curl note above](#a-note-on-curl-and-sessions--read-this-if-something-isnt-working) keeps working after the session itself expires. |
+| `TTL` | `time.Duration` | Optional | `30d` | Lifetime of the current session token — the `expiresAt` on every session in the [list responses](#listing-sessions) above. Each refresh issues a new token valid for another `TTL`. |
+| `IdleTTL` | `time.Duration` | Optional | `7d` | Timeout since last activity. An idle session cannot be refreshed. Must not exceed `TTL`. |
+| `RefreshTokenTTL` | `time.Duration` | Optional | `30d` | Refresh deadline, counted from sign-in and not extended by refresh: the `refreshExpiresAt` on every session. Until then, the transparent refresh described in [the curl note above](#a-note-on-curl-and-sessions--read-this-if-something-isnt-working) renews an expired token. Must not be less than `TTL`. |
 | `TokenTTL` | `time.Duration` | Optional | `1h` | Lifetime of verification and password-reset tokens. |
-| `MaxLifetime` | `time.Duration` | Optional | `0` — no limit | If set, must be `>= TTL`. |
-| `GraceWindow` | `*time.Duration` | Optional | `5s` | Window a just-rotated refresh token is still accepted, so two requests racing to refresh don't log the user out. `nil` (leave the field out) means "use the default"; set it with `goauth.Duration(...)` — `goauth.Duration(0)` turns it off. |
+| `MaxLifetime` | `time.Duration` | Optional | `0` — no limit | Absolute limit from sign-in. If set, must be `>= TTL`. |
+| `GraceWindow` | `*time.Duration` | Optional | `5s` | Window in which requests racing to refresh the same token all succeed, so a page load that fires several calls at once does not log the user out. `nil` (leave the field out) means "use the default"; set it with `goauth.Duration(...)` — `goauth.Duration(0)` turns it off. |
 | `TouchDebounce` | `*time.Duration` | Optional | `5m` | Minimum interval between `last_active_at` writes — what makes `lastActiveAt` in the list responses a few minutes stale rather than exact. Same `nil`-vs-pointer rule as `GraceWindow`; `goauth.Duration(0)` writes on every authenticated request. |
 
 `GraceWindow` and `TouchDebounce` are `*time.Duration`, not `time.Duration`, specifically so "left unset" (`nil`) and "explicitly off" (a pointer to `0`) can't collide the way they would on a plain value field.
 
 **Expected errors**
 
-- `session_ttl must be positive`
-- `session_idle_ttl must be positive`
-- `session_idle_ttl must not exceed session_ttl`
-- `refresh_token_ttl must be positive`
-- `refresh_token_ttl must not be less than session_ttl`
-- `session token_ttl must be positive` — only reachable via an explicit negative value; an omitted one defaults to `1h`.
-- `session grace_window must not be negative (use goauth.Duration(0) to turn it off)` — hint: you passed a negative duration.
-- `session touch_debounce must not be negative (use goauth.Duration(0) to turn it off)` — same hint.
-- `session max_lifetime must not be negative (0 = no limit)`
-- `session max_lifetime must not be less than session_ttl` — hint: only checked when `MaxLifetime` is set above zero.
+- `Session.TTL: must be positive`
+- `Session.IdleTTL: must be positive`
+- `Session.IdleTTL: must not exceed Session.TTL`
+- `Session.RefreshTokenTTL: must be positive`
+- `Session.RefreshTokenTTL: must not be less than Session.TTL`
+- `Session.TokenTTL: must be positive` — only reachable via an explicit negative value; an omitted one defaults to `1h`.
+- `Session.GraceWindow: must not be negative (use goauth.Duration(0) to turn it off)` — hint: you passed a negative duration.
+- `Session.TouchDebounce: must not be negative (use goauth.Duration(0) to turn it off)` — same hint.
+- `Session.MaxLifetime: must not be negative (0 means no limit)`
+- `Session.MaxLifetime: must not be less than Session.TTL` — hint: only checked when `MaxLifetime` is set above zero.
 
 Cookie delivery lives under `WithBrowser(BrowserConfig{APIURL, AllowedOrigins, Cookies: CookieConfig{...}})`. Cookies default to host-only, path `/`, Lax, and names `goauth_session` / `goauth_refresh`. Secure derives from the public API origin and environment; HTTP development works, and insecure `SameSite=None` is rejected in every environment. See [full browser configuration](../configuration.mdx#withbrowser-required-allowedorigins) and [session lifetimes](../configuration.mdx#withsession-optional).
 
@@ -78,7 +83,7 @@ func myLoginHandler(a *goauth.Auth) http.HandlerFunc {
             // continuation here. Do not issue cookies before it succeeds.
             return
         }
-        if err := a.SetSessionCookies(w, r, result.Session.ID, result.SessionToken, result.RefreshToken); err != nil {
+        if err := a.SetSessionCookies(w, r, result); err != nil {
             http.Error(w, "Could not issue authentication cookies", http.StatusInternalServerError)
             return
         }
@@ -88,7 +93,7 @@ func myLoginHandler(a *goauth.Auth) http.HandlerFunc {
 }
 ```
 
-- `SetSessionCookies(w, r, sessionID, sessionToken, refreshToken) error` atomically prepares session-bound CSRF protection before writing authentication cookies. Pass the stable ID from the service result, not a raw token as the ID. Handle the error before writing a success response.
+- `SetSessionCookies(w, r, result) error` atomically prepares session-bound CSRF protection before writing authentication cookies. Pass the result that issued the session: `*api.SessionResult`, `*api.LoginResult`, `*api.RegisterResult`, `*api.CompleteInviteRegistrationResult`, `*api.VerifyTwoFactorResult` or `*api.OAuthCallbackResult`, or an `api.SessionCredentials{SessionID, SessionToken, RefreshToken}` for credentials from elsewhere. A result that issued no session returns `goauth.ErrNoSessionIssued` and writes nothing. Handle the error before writing a success response.
 - `ClearSessionCookies(w, r) error` expires credentials and issues fresh anonymous CSRF protection. Call after successful server-side revocation, and handle errors.
 - `RotateCSRFToken(w, r) error` replaces CSRF protection for credential changes that keep the session. It is request-aware and cannot be disabled.
 
@@ -119,11 +124,11 @@ curl -X POST https://api.myapp.com/auth/login \
 curl https://api.myapp.com/auth/sessions -b cookies.txt -c cookies.txt
 ```
 
-`AuthMiddleware` transparently rotates your session when the session cookie has expired but the refresh cookie is still valid — it issues new `Set-Cookie` headers on that same response rather than erroring. If you only ever read from the jar (`-b`) and never let curl write back to it (`-c`), you keep replaying the old token, and once the refresh window closes too you'll get a `401 session_expired` that looks like it came from nowhere. Always pass both flags pointing at the same file.
+`AuthMiddleware` transparently rotates your session when the session token has expired — including when the browser or curl has already dropped the expired session cookie — as long as the refresh cookie is still valid. It issues new `Set-Cookie` headers on that same response rather than erroring. Requests racing with that one inside `GraceWindow` (a page load firing several calls at once) authenticate as the rotated session without new cookies; only the first response carries them. If you only ever read from the jar (`-b`) and never let curl write back to it (`-c`), you keep replaying the old token, and once the refresh window closes too you'll get a `401 session_expired` that looks like it came from nowhere. Always pass both flags pointing at the same file.
 
 **Backend failures are not expired credentials.** Session-validation or refresh backend failures return `500 internal_error`; the protected handler does not run. If rotation succeeds but the following user lookup fails, the response includes the new cookies even with the 500. Keep accepting `Set-Cookie` on error responses and do not clear credentials merely because the API returns a 500. A canceled connection may prevent the client from receiving either the response or its cookies.
 
-**2. Every mutation needs the allowed `Origin` and a matching CSRF header.** `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke`, and `DELETE /auth/sessions` are state-changing, so they run through the same `OriginCheck` as register/login — see [Authentication → Origin checking](./authentication.mdx#origin-checking). The two list endpoints and `GET /auth/me` are `GET` requests and don't need it; `OriginCheck` only inspects `POST`/`PUT`/`PATCH`/`DELETE`.
+**2. Every mutation needs the allowed `Origin` and a matching CSRF header.** `DELETE /auth/sessions/{sessionID}`, `POST /auth/sessions/revoke`, and `DELETE /auth/sessions` are state-changing, so they run through the same `OriginCheck` as register/login — see [Authentication → Origin checking](./authentication.mdx#origin-checking). The two list endpoints and `GET /auth/me` are `GET` requests and don't need it; `OriginCheck` only inspects `POST`/`PUT`/`PATCH`/`DELETE`.
 
 <Callout type="info" title="Is this secure?">
   Yes — curl isn't bypassing anything here, it's just making manual what a browser normally hides. The session cookie is the actual credential: it's a random token, stored server-side only as a SHA-256 hash (see [Schemas → sessions](../schemas.mdx#sessions)), never guessable from the session ID. Every revoke query is scoped with `WHERE user_id = ... AND id = ...`, so knowing or guessing another session's ID never lets you touch it — `RevokeSession` returns the same `404 session_not_found` whether the ID doesn't exist or just isn't yours. curl can do everything a browser can *because it has the same cookie*, not because any check was skipped.
@@ -198,8 +203,8 @@ Which fields you actually get:
 
 | Code | Status | Cause |
 |---|---|---|
-| `session_expired` | 401 | No session cookie, or one that expired with no usable refresh cookie |
-| `unauthorized` | 401 | Session cookie doesn't validate (bad signature, not found, user deleted) |
+| `session_expired` | 401 | The presented session expired or timed out from inactivity, and no refresh cookie renewed it |
+| `unauthorized` | 401 | No session cookie (never signed in, or signed out): `Sign in required`. A session token the server does not know, such as one already rotated or revoked (`Invalid session`), or a session whose user was deleted (`User not found`) |
 | `user_banned` | 403 | Account is banned — surfaces here even mid-session, during the transparent-refresh path |
 
 ---
@@ -214,7 +219,18 @@ curl https://api.myapp.com/auth/me -b cookies.txt -c cookies.txt
 
 #### Programmatic (Go)
 
-There's no dedicated "get me" service method — the HTTP layer reads the user already attached to the request context by `AuthMiddleware`. Calling this directly in Go means you already have the user from wherever you got it (e.g. `middleware.GetUserFromContext(ctx)` inside your own handler), so there's nothing extra to call.
+`auth.Account(actor).Profile.Get(ctx)` returns the account as it is now, rechecking the session and the account's access like every other account operation:
+
+```go
+actor, ok := middleware.Actor(r.Context())
+if !ok {
+    http.Error(w, "unauthorized", http.StatusUnauthorized)
+    return
+}
+user, err := auth.Account(actor).Profile.Get(r.Context())
+```
+
+Inside a handler registered with `Handle`, `HandleFunc` or `RequireAuth`, `middleware.User(r.Context())` returns the user record authentication already loaded for this request, without another lookup.
 
 ---
 
@@ -228,9 +244,9 @@ const me = await apiRequest(API_BASE, "GET", "/auth/me");
 
 ### `POST /auth/refresh` — Refresh cookie required
 
-Rotates both the session token and refresh token. The refresh token comes from the cookie, not the body. On success, new `Set-Cookie` headers are issued for both tokens. On failure, both cookies are cleared.
+Rotates both the session token and refresh token. The refresh token comes from the cookie, not the body. On success, new `Set-Cookie` headers are issued for both tokens; the refresh cookie lives only until the session's fixed `refreshExpiresAt`. When the refresh token is rejected, both cookies are cleared, by this endpoint and by the transparent refresh alike. A backend failure (`500`) leaves them in place, and so does a request that lost a race with another refresh of the same token inside `GraceWindow`: it answers `200` with the rotated session and no `Set-Cookie`, because the winning response carries the new cookies.
 
-This is what `AuthMiddleware` calls transparently when the session cookie has expired but the refresh cookie is still valid — but you can also call it explicitly if you want to force a rotation.
+`AuthMiddleware` performs the same rotation transparently on any authenticated request once the session token has expired, so clients rarely need this endpoint. Call it explicitly to force a rotation.
 
 ```json
 {
@@ -250,7 +266,12 @@ This is what `AuthMiddleware` calls transparently when the session cookie has ex
 
 | Code | Status | Cause |
 |---|---|---|
-| `invalid_refresh` | 401 | No refresh cookie, or one that expired / was revoked |
+| `invalid_refresh` | 401 | No refresh cookie |
+| `invalid_refresh_token` | 401 | Unknown refresh token, for example after sign-out or revocation |
+| `refresh_expired` | 401 | The refresh deadline (`refreshExpiresAt`) has passed |
+| `session_expired` | 401 | The session timed out from inactivity, so it cannot be refreshed |
+| `session_revoked` | 401 | A refresh token was reused after its grace window; the session is revoked as suspected theft |
+| `max_lifetime_exceeded` | 401 | `MaxLifetime` since sign-in has passed |
 
 ---
 
@@ -270,7 +291,8 @@ curl -X POST https://api.myapp.com/auth/refresh \
 
 ```go
 result, err := auth.Services().Session.RefreshSession(ctx, refreshToken)
-// result.SessionToken / result.RefreshToken are the raw values — set them as cookies yourself
+// result.SessionToken / result.RefreshToken are the raw values;
+// auth.SetSessionCookies(w, r, result) writes them as cookies
 ```
 
 ---
@@ -294,8 +316,8 @@ Both endpoints return the caller's **own** sessions only, plus `currentSessionId
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `offset` | `int` | `0` | |
-| `limit` | `int` | `20` | Clamped to a max of `100` — a larger value is silently capped, not rejected |
+| `offset` | `int` | `0` | Negative values become `0`. |
+| `limit` | `int` | `20` | Nonpositive values use `20`; positive values cap at `100`. |
 
 ```json
 {
@@ -338,7 +360,7 @@ curl "https://api.myapp.com/auth/sessions?offset=0&limit=20" -b cookies.txt -c c
 #### Programmatic (Go)
 
 ```go
-sessions, total, err := auth.Services().Session.List(ctx, api.ListSessionsInput{UserID: userID, Offset: 0, Limit: 20})
+sessions, total, err := auth.Account(actor).Session.List(ctx, api.ListOwnSessionsInput{Offset: 0, Limit: 20})
 ```
 
 ---
@@ -383,7 +405,7 @@ curl https://api.myapp.com/auth/sessions/all -b cookies.txt -c cookies.txt
 #### Programmatic (Go)
 
 ```go
-sessions, err := auth.Services().Session.ListAll(ctx, userID)
+sessions, err := auth.Account(actor).Session.ListAll(ctx)
 ```
 
 ---
@@ -400,7 +422,7 @@ For a complete session list UI, see [Client → Sessions](./client/sessions.mdx#
 
 All three endpoints are user-scoped — every query includes `WHERE user_id = ...`, so there's no way to revoke a session that isn't yours, even with a valid-looking ID.
 
-### Revoke one — `DELETE /auth/sessions/{id}`
+### Revoke one — `DELETE /auth/sessions/{sessionID}`
 
 `id` is the session's own ID (the `id` field from the list responses above), not the raw session token.
 
@@ -430,7 +452,7 @@ curl -X DELETE https://api.myapp.com/auth/sessions/9e2c... \
 #### Programmatic (Go)
 
 ```go
-revoked, err := auth.Services().Session.RevokeByIDForUser(ctx, api.RevokeSessionForUserInput{SessionID: sessionID, UserID: userID})
+revoked, err := auth.Account(actor).Session.RevokeByID(ctx, sessionID)
 if err == nil && !revoked {
     // treat as session_not_found — it existed but wasn't this user's, or didn't exist at all
 }
@@ -483,9 +505,7 @@ curl -X POST https://api.myapp.com/auth/sessions/revoke \
 #### Programmatic (Go)
 
 ```go
-revoked, err := auth.Services().Session.RevokeManyForUser(ctx, api.RevokeSessionsForUserInput{
-    SessionIDs: []string{"9e2c...", "a71f..."}, UserID: userID,
-})
+revoked, err := auth.Account(actor).Session.RevokeMany(ctx, []string{"9e2c...", "a71f..."})
 ```
 
 ---
@@ -529,9 +549,9 @@ curl -X DELETE https://api.myapp.com/auth/sessions \
 #### Programmatic (Go)
 
 ```go
-err := auth.Services().Session.RevokeAllExcept(ctx, api.RevokeAllSessionsExceptInput{UserID: userID, ExceptSessionID: currentSessionID})
-// or, if you don't have a "current" session to preserve:
-err := auth.Services().Session.RevokeAll(ctx, userID)
+err := auth.Account(actor).Session.RevokeOthers(ctx)
+// or revoke every session of this account, including the initiating session:
+err = auth.Account(actor).Session.RevokeAll(ctx)
 ```
 
 ---

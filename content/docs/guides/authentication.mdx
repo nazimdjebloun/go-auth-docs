@@ -55,7 +55,7 @@ The **Client** examples below call a small `apiRequest(baseUrl, method, path, bo
 
 ## Origin checking
 
-Routes protected by `middleware.OriginCheck` check state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) before they reach a handler. A request with **neither** an `Origin` nor a `Referer` header gets a JSON `403` with error code `csrf_headers_missing` — which is why every `curl` example on this page below sets `-H "Origin: https://myapp.com"`. Without it, they 403 against any real deployment.
+Routes behind go-auth's Origin check (the built-in routes, `Protect`, `Handle` and `RequireCSRF`) check state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) before they reach a handler. A request with **neither** an `Origin` nor a `Referer` header gets a JSON `403` with error code `csrf_headers_missing` — which is why every `curl` example on this page below sets `-H "Origin: https://myapp.com"`. Without it, they 403 against any real deployment.
 
 <Callout type="warn" title="This is a plausibility check, not proof the request came from a browser">
   `Origin` is a browser signal, not a credential: a command-line client can send the same header. It protects a victim's browser from cross-site requests; it does not restrict direct API clients. CSRF tokens, rate limits, and application rules enforce the remaining controls.
@@ -118,11 +118,18 @@ The raw session and refresh tokens are never in this body — they're set as `Ht
 {
   "user": { "...": "same shape as above, isVerified: false" },
   "step": "verify_email",
-  "message": "Verification email sent. Please verify your email to continue."
+  "verificationDelivery": "sent",
+  "message": "Account created. Verification email sent. Please verify your email to continue."
 }
 ```
 
-No cookies are set on this response. The account exists in the database, but there's nothing to authenticate with yet — the client has to go through [Verifying the email](#verifying-the-email) below.
+No session or refresh cookies are issued on this response. The account exists
+in the database and must complete [email verification](#verifying-the-email).
+If preparing or sending the code fails after account creation, the response is
+still `201`/`verify_email`, with `verificationDelivery: "failed"` and a message
+offering resend. `not_sent` reports reuse/cooldown rather than a fresh message.
+Do not retry signup: offer the public resend operation. See the
+[delivery contract](./authentication-outcomes.mdx#verification-delivery-after-signup).
 
 **Response — `TwoFactorConfig.RequireEmail2FA: true`** (`201 Created`) — a session is not issued; register reaches this gate only when `RequireEmailVerification` is off; otherwise it returns the verification response above (see [Two-factor authentication](#two-factor-authentication)):
 
@@ -147,7 +154,7 @@ Alongside this body, a binding cookie is set (`_2fa_challenge` by default) — s
 | `name_required` | 400 | `name` was empty after trimming |
 | `weak_password` | 400 | Fails `PasswordPolicy` — the message names exactly what's missing, e.g. `Password must be at least 8 characters with an uppercase letter` |
 | `email_already_exists` | 409 | An account with that email already exists — including the loser of a race between two concurrent registrations for the same email |
-| `method_disabled` | 405 | `EmailPassword` is `false` |
+| `method_disabled` | 503 | `EmailPassword` is `false` |
 | `forbidden` | 403 | `AllowPublic` is `false` — registration is invite-only |
 | `internal_error` | 500 | Hashing or database failure |
 
@@ -183,23 +190,32 @@ result, err := auth.Services().Auth.Register(ctx, api.RegisterInput{
     UserAgent: r.UserAgent(), // optional — same
 })
 if err != nil {
-    // err is always a *domain.AuthError under the hood — extract it with
-    // errors.As(err, &authErr) for authErr.Code/.Message, or match a
-    // specific one with errors.Is(err, domain.ErrEmailAlreadyExists)
-    // — see Error Handling → Handling errors programmatically.
+    // Handle the error before using result. Domain errors support errors.Is
+    // and errors.As; infrastructure errors may wrap their original cause.
+    // See Error Handling → Handling errors programmatically.
+    return err
 }
 
 if result.RequiresVerification {
     // result.Session, result.SessionToken, result.RefreshToken are all zero-valued here
+    // result.VerificationDelivery reports Sent, NotSent, or Failed using api constants.
+    // A failed delivery does not undo the account: offer resend, not another signup.
 } else if result.RequiresTwoFactor {
     // no session issued yet — result.TwoFactorChallenge is the challenge id,
     // result.BindingToken() is what the handler would set as a cookie —
     // same shape as the Login gated response below
 } else {
-    // result.SessionToken / result.RefreshToken are the raw values —
-    // set them as cookies yourself, or hand them to your own token transport
+    // result.SessionToken / result.RefreshToken are the raw values:
+    // auth.SetSessionCookies(w, r, result) writes them as cookies, or hand
+    // result.Credentials() to your own token transport
 }
 ```
+
+Result types never put a credential into JSON. Session and refresh tokens,
+challenge binding tokens and OAuth state are tagged `json:"-"`, so encoding a
+result can't leak them. For a JSON body, send `api.AuthenticationResponse`, the
+credential-free shape the built-in handlers return, and deliver the tokens
+through cookies or your own channel.
 
 ---
 
@@ -213,7 +229,8 @@ const result = await apiRequest(API_BASE, "POST", "/auth/register", {
 });
 
 if (result.step === "verify_email") {
-  // show "check your email" — no session exists yet
+  // Show result.message and verification with a resend action.
+  // verificationDelivery === "failed" still means the account was created.
 } else if (result.step === "two_factor") {
   setChallengeId(result.challengeId); // show the code screen; no session exists yet
 } else {
@@ -250,7 +267,7 @@ Only relevant when `RequireEmailVerification: true`. Two ways in: a link with a 
 | `user_not_found` | 404 | The user behind the token no longer exists |
 | `internal_error` | 500 | Database failure while marking the user verified or the token used |
 
-**`POST /auth/verify-email/resend`** — body `{ "email": "..." }`. Queues the request before account lookup and returns a generic acceptance message whether or not the account exists. Queue failures return `internal_error` (`500`) for every address. Delivery happens in the background; authenticated resend remains synchronous and returns `codeSent`.
+**`POST /auth/verify-email/resend`** — body `{ "email": "..." }`. Queues the request before account lookup and returns a generic acceptance message whether or not the account exists. Queue failures return `internal_error` (`500`) for every address. Delivery happens in the background. The same route with no body resends to the signed-in account instead; that send is synchronous and returns `codeSent`.
 
 #### curl
 
@@ -324,7 +341,7 @@ Two-step: look up the invite to pre-fill the form, then complete registration wi
 
 | Code | Status | Cause |
 |---|---|---|
-| `method_disabled` | 405 | `InviteSignup` is `false` |
+| `method_disabled` | 503 | `InviteSignup` is `false` |
 | `invite_not_found` | 404 | Bad code |
 | `invite_already_used` / `invite_expired` | 410 | Invite no longer usable — a revoked invite also surfaces as `invite_already_used` |
 | `name_required` | 400 | Blank name |
@@ -356,7 +373,7 @@ curl -X POST https://api.myapp.com/auth/invite/register \
 invite, err := auth.Services().Invite.GetInviteByToken(ctx, rawToken)
 // invite.Email — pre-fill the form with this
 
-result, err := auth.Services().Invite.CompleteInviteRegistration(ctx, api.CompleteInviteInput{
+result, err := auth.Services().Invite.CompleteInviteRegistration(ctx, api.CompleteInviteRegistrationInput{
     Code:            rawToken,
     Name:            "Ada Lovelace",
     Password:        "correct horse battery staple 1",
@@ -550,7 +567,7 @@ curl -X POST https://api.myapp.com/auth/2fa/verify \
 #### Programmatic (Go)
 
 ```go
-result, err := auth.Services().TwoFactor.Verify(ctx, api.TwoFactorVerifyInput{
+result, err := auth.Services().TwoFactor.Verify(ctx, api.VerifyTwoFactorInput{
     ChallengeID: challengeID, BindingToken: bindingToken, Code: code,
     IP: r.RemoteAddr, UserAgent: r.UserAgent(),
 })
@@ -600,7 +617,7 @@ curl -X POST https://api.myapp.com/auth/2fa/resend \
 #### Programmatic (Go)
 
 ```go
-result, err := auth.Services().TwoFactor.Resend(ctx, api.TwoFactorResendInput{ChallengeID: challengeID, BindingToken: bindingToken})
+result, err := auth.Services().TwoFactor.Resend(ctx, api.ResendTwoFactorInput{ChallengeID: challengeID, BindingToken: bindingToken})
 ```
 
 ---
@@ -639,13 +656,13 @@ curl -X POST https://api.myapp.com/auth/logout \
 
 #### Programmatic (Go)
 
-The HTTP handler revokes by the raw session token — the same value stored in the cookie — not by session ID:
+For a custom transport, bind the authenticated actor and revoke its own session:
 
 ```go
-err := auth.Services().Session.Revoke(ctx, sessionToken) // sessionToken is the raw value from the cookie, not the session's ID
+err := auth.Account(actor).Session.Logout(ctx)
 ```
 
-If you only have the session ID instead (e.g. an admin ending one specific session — see [Routes → Sessions](../routes/sessions.mdx)), use `auth.Services().Auth.Logout(ctx, sessionID)` instead — same effect, looked up differently.
+Obtain `actor` from trusted authentication. Verification-pending identities can log out too. For ending another account's session, use an authorized `Services().Admin` operation. Raw token/ID revocation remains available only through `Trusted().Session`/`Trusted().Auth` for explicit backend integration.
 
 ---
 
