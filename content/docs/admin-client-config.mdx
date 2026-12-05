@@ -52,9 +52,7 @@ goauth.WithBrowser(goauth.BrowserConfig{
     AllowedOrigins: []string{"https://app.example.com", "https://admin.example.com"},
     Cookies: goauth.CookieConfig{
         Domain: "",
-        Path: "/",
         SameSite: http.SameSiteLaxMode,
-        Secure: goauth.SecureAlways(),
     },
 })
 ```
@@ -101,7 +99,7 @@ async function getCSRFToken(force = false): Promise<string> {
 }
 
 const csrfErrors = new Set([
-  "csrf_token_missing", "csrf_token_invalid", "csrf_token_mismatch",
+  "csrf_token_required", "csrf_token_invalid", "csrf_token_mismatch",
 ])
 
 let onUnauthorized: (() => void) | null = null
@@ -169,9 +167,7 @@ export async function apiRequest<T = unknown>(
     ) {
       onUnauthorized?.()
     }
-    if (res.status === 429) {
-      err.retryAfter = Number(res.headers.get("Retry-After")) || undefined
-    }
+    err.retryAfter = Number(res.headers.get("Retry-After")) || undefined
     throw err
   }
 
@@ -240,10 +236,10 @@ export const adminApi = {
     apiRequest("PATCH", `/admin/users/${userId}/role`, { role }),
 
   ban: (userId: string) =>
-    apiRequest("PATCH", `/admin/users/${userId}/ban`),
+    apiRequest("POST", `/admin/users/${userId}/ban`),
 
   unban: (userId: string) =>
-    apiRequest("PATCH", `/admin/users/${userId}/unban`),
+    apiRequest("POST", `/admin/users/${userId}/unban`),
 
   deleteUser: (userId: string) =>
     apiRequest("DELETE", `/admin/users/${userId}`),
@@ -287,13 +283,13 @@ export const adminApi = {
     apiRequest("GET", `/admin/invites?${new URLSearchParams(params as Record<string, string>)}`),
 
   revokeInvite: (inviteId: string) =>
-    apiRequest("DELETE", `/admin/invites/${inviteId}`),
+    apiRequest("POST", `/admin/invites/${inviteId}/revoke`),
 
   resendInvite: (inviteId: string) =>
     apiRequest("POST", `/admin/invites/${inviteId}/resend`),
 
   deleteInvite: (inviteId: string) =>
-    apiRequest("DELETE", `/admin/invites/${inviteId}/hard`),
+    apiRequest("POST", `/admin/invites/${inviteId}/delete`),
 }
 ```
 

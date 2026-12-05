@@ -62,7 +62,7 @@ The admin context uses `goauth_admin_session` / `goauth_admin_refresh` and its o
 
 ## Writing your own login handler
 
-`a.Services().Auth.Login` (and `Register`) return raw tokens — service calls do not write HTTP responses or set cookies. If you're writing a custom handler (a different response shape, extra steps before the session is issued) instead of using the built-in handler from `a.Handler("POST /auth/login")`, use these three methods to reproduce the exact cookie behavior the built-in handlers use:
+`a.Services().Auth.Login` (and `Register`) return raw tokens — service calls do not write HTTP responses or set cookies. If you're writing a custom handler (a different response shape, extra steps before the session is issued) instead of using the built-in handler from `a.Handler(routes.Login)` (or `a.Handler("POST /auth/login")`), use these three methods to reproduce the exact cookie behavior the built-in handlers use:
 
 Import `github.com/nazimdjebloun/go-auth/api` for `api.LoginInput` in this example.
 
@@ -74,7 +74,7 @@ func myLoginHandler(a *goauth.Auth) http.HandlerFunc {
 			Password: r.FormValue("password"),
 		})
 		if err != nil {
-			// handle err
+			a.WriteError(w, err) // the status and body POST /auth/login would send
 			return
 		}
 
@@ -224,10 +224,14 @@ curl https://api.myapp.com/auth/me -b cookies.txt -c cookies.txt
 ```go
 actor, ok := middleware.Actor(r.Context())
 if !ok {
-    http.Error(w, "unauthorized", http.StatusUnauthorized)
+    auth.WriteError(w, domain.ErrUnauthorized)
     return
 }
 user, err := auth.Account(actor).Profile.Get(r.Context())
+if err != nil {
+    auth.WriteError(w, err)
+    return
+}
 ```
 
 Inside a handler registered with `Handle`, `HandleFunc` or `RequireAuth`, `middleware.User(r.Context())` returns the user record authentication already loaded for this request, without another lookup.
@@ -266,12 +270,12 @@ Rotates both the session token and refresh token. The refresh token comes from t
 
 | Code | Status | Cause |
 |---|---|---|
-| `invalid_refresh` | 401 | No refresh cookie |
-| `invalid_refresh_token` | 401 | Unknown refresh token, for example after sign-out or revocation |
-| `refresh_expired` | 401 | The refresh deadline (`refreshExpiresAt`) has passed |
+| `refresh_token_required` | 401 | No refresh cookie |
+| `refresh_token_invalid` | 401 | Unknown refresh token, for example after sign-out or revocation |
+| `refresh_token_expired` | 401 | The refresh deadline (`refreshExpiresAt`) has passed |
 | `session_expired` | 401 | The session timed out from inactivity, so it cannot be refreshed |
 | `session_revoked` | 401 | A refresh token was reused after its grace window; the session is revoked as suspected theft |
-| `max_lifetime_exceeded` | 401 | `MaxLifetime` since sign-in has passed |
+| `session_lifetime_exceeded` | 401 | `MaxLifetime` since sign-in has passed |
 
 ---
 
@@ -373,50 +377,7 @@ const { sessions, total, currentSessionId } = await apiRequest(
 );
 ```
 
-For a complete session list UI with pagination, see [Client → Sessions](./client/sessions.mdx#list-sessions-paginated).
-
----
-
-### All at once — `GET /auth/sessions/all`
-
-No query params, no pagination — every active session in one response. Same per-session shape as above, just without `total`/`limit`/`offset`.
-
-```json
-{
-  "sessions": [
-    { "id": "9e2c...", "userId": "b3f1..." }
-  ],
-  "currentSessionId": "9e2c..."
-}
-```
-
-Errors are the same as the paginated endpoint.
-
----
-
-#### curl
-
-```bash
-curl https://api.myapp.com/auth/sessions/all -b cookies.txt -c cookies.txt
-```
-
----
-
-#### Programmatic (Go)
-
-```go
-sessions, err := auth.Account(actor).Session.ListAll(ctx)
-```
-
----
-
-#### Client
-
-```ts
-const { sessions, currentSessionId } = await apiRequest(API_BASE, "GET", "/auth/sessions/all");
-```
-
-For a complete session list UI, see [Client → Sessions](./client/sessions.mdx#list-all-sessions).
+For a complete session list UI with pagination, see [Client → Sessions](./client/sessions.mdx#list-sessions-paginated). There is no unpaginated list: a user's session count has no upper bound, so page through it.
 
 ## Revoking sessions
 

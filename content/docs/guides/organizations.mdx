@@ -20,7 +20,7 @@ Membership JSON exposes `orgRoleId` and `orgRoleAssignmentRevision`; `role` rema
 the fixed classification. Invites accept `orgRoleId` plus `expectedRoleRevision`
 in place of `role`. Use permission middleware to enforce custom-role access.
 
-Multi-tenancy: users can belong to more than one organization, hold a different role in each, and scope a session to one of them at a time. Disabled by default — with `WithOrganizations` unset (or `Enable: false`), none of the routes on this page are mounted at all, and `auth.Services().Org` is `nil`.
+Multi-tenancy: users can belong to more than one organization, hold a different role in each, and scope a session to one of them at a time. Disabled by default — with `WithOrganizations` unset (or `Enabled: false`), none of the routes on this page are mounted at all, and `auth.Services().Org` is `nil`.
 
 For state-changing requests, every curl example below needs the same `-H "Origin: https://myapp.com"` treatment as [Authentication](./authentication.mdx#origin-checking) — omitted from most snippets below for brevity, but required in practice.
 
@@ -30,7 +30,7 @@ The curl mutation examples use `jq` to read the mandatory CSRF bootstrap JSON. K
 
 ```go
 goauth.WithOrganizations(goauth.OrganizationConfig{
-    Enable:         true,               // optional, default false
+    Enabled:        true,               // optional, default false
     MaxOrgsPerUser: 10,                 // optional, default 0 (built-in cap of 100)
     InviteTTL:      7 * 24 * time.Hour, // optional, default 7d
 })
@@ -38,7 +38,7 @@ goauth.WithOrganizations(goauth.OrganizationConfig{
 
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `Enable` | `bool` | Optional | `false` | Nothing on this page exists until this is `true`. |
+| `Enabled` | `bool` | Optional | `false` | Nothing on this page exists until this is `true`. |
 | `MaxOrgsPerUser` | `int` | Optional | `0` — built-in cap of 100 | Counts orgs a user **owns**, not every org they're a member of. Enforced on both org creation and being granted/invited as Owner. |
 | `InviteTTL` | `time.Duration` | Optional | `7d` | How long a code from [Creating an invite](#creating-an-invite--post-authorgsorgidinvites) stays valid. |
 
@@ -91,8 +91,8 @@ Auth: any authenticated user. Body: `{ "name", "slug" }`. The caller becomes the
 
 | Code | Status | Cause |
 |---|---|---|
-| `invalid_name` | 400 | `name` is empty |
-| `invalid_slug` | 400 | `slug` is over 255 bytes |
+| `invalid_name` | 400 | `name` is empty after trimming, over 100 characters, or contains a control or invisible formatting character |
+| `invalid_slug` | 400 | `slug`, trimmed and lowercased, is not 1 to 63 letters, digits or hyphens starting and ending with a letter or digit |
 | `org_slug_reserved` | 400 | `slug` is one of the reserved words (`api`, `admin`, `auth`, `www`, ... — see [Configuration](../configuration.mdx) for the full list) |
 | `org_slug_exists` | 409 | Another org already has that slug |
 | `org_limit_reached` | 400 | Caller already owns `MaxOrgsPerUser` orgs |
@@ -138,14 +138,10 @@ Auth: any authenticated user. Every org the caller belongs to, any role. Query p
 | `orderBy` | `name`, `created_at`, `member_count` | `name` | An explicitly supplied unsupported value is a **400**. |
 | `orderDirection` | `asc`, `desc` | `asc` | An explicitly supplied unsupported value is a **400**. |
 | `offset` | integer | `0` | |
-| `limit` | integer | `20` | **Omit entirely** for the default page of 20. **`limit=0`** explicitly means unlimited — every org the caller belongs to, in one response. Any other value is capped at `100`. This distinction only exists because the param was left off vs. sent as `0` — see the callout below. |
+| `limit` | integer | `20` | 1–100. Omit it for the default page of 20; `0`, a negative or larger value is `400 invalid_input`. See [paging](../routes/index.mdx#paging). |
 
 <Callout type="warn" title="Explicit invalid filters and sorts are rejected">
   Every organization listing rejects a supplied unsupported `role`, `orderBy`, or `orderDirection` with `400 invalid_input`; omitted sort params still use the documented defaults. This avoids a request silently producing a list ordered differently from what its caller asked for. An empty `role=` remains "no filter", so a `<select>` bound directly to the query param works unchanged.
-</Callout>
-
-<Callout type="info" title="Why limit=0 means something different from omitting it">
-  `ListUserOrgsInput.Limit` is `*int`, not `int`, specifically so the service can tell "the caller didn't say" (`nil` → default 20) apart from "the caller explicitly wants everything" (`&0` → unlimited). A plain `int` can't make that distinction — Go's zero value is `0` either way. The HTTP handler mirrors this by checking whether the `limit` query param is *present*, not just parsing it: an absent or unparsable `limit` becomes `nil`, `limit=0` becomes a pointer to `0`. The same semantics apply to [members](#list-members--get-authorgsorgidmembers) and [invites](#listing-invites--get-authorgsorgidinvites) below — but not to the admin `GET /admin/users` listing, which has no unlimited escape hatch.
 </Callout>
 
 ```json
@@ -184,7 +180,7 @@ curl "https://api.myapp.com/auth/orgs/count?search=acme" -b cookies.txt -c cooki
 
 ```go
 result, err := auth.Account(actor).Org.ListUserOrgs(ctx, api.ListOwnOrgsInput{
-    Offset: 0, Limit: nil, // nil = default 20; &0 = unlimited
+    Offset: 0, Limit: 0, // 0 = the default 20; at most 100
     OrderBy: api.UserOrgSortCreatedAt, OrderDirection: api.SortDescending,
 })
 // result.Orgs, result.Limit, result.Offset
@@ -243,7 +239,7 @@ See [Get organization](./client/organizations.mdx#get-organization) for the wrap
 
 ## Updating and deleting orgs
 
-### Update an org — `PUT /auth/orgs/{orgID}`
+### Update an org — `PATCH /auth/orgs/{orgID}`
 
 Auth: org admin or above. Body: `{ "name"?, "slug"? }`. Both fields are pointers, so omitting one leaves it unchanged rather than clearing it. Unlike `WithRegistration`, this is a partial update.
 
@@ -347,7 +343,7 @@ Auth: org member. Query params, all optional:
 | `orderBy` | `joined_at`, `role`, `name`, `email` | `joined_at` | An explicitly supplied unsupported value is a **400**. |
 | `orderDirection` | `asc`, `desc` | `asc` | An explicitly supplied unsupported value is a **400**. |
 | `offset` | integer | `0` | |
-| `limit` | integer | `20` | Omit for the default page of 20. **`limit=0`** is explicit unlimited — every member of the org, in one response. Other values are capped at `100`. See the `limit=0` callout under [List your orgs](#list-your-orgs--get-authorgs) — same semantics here. |
+| `limit` | integer | `20` | 1–100, default 20. See [paging](../routes/index.mdx#paging). |
 
 ```json
 {
@@ -388,7 +384,7 @@ curl "https://api.myapp.com/auth/orgs/a1b2.../members/count?role=admin&search=ja
 
 ```go
 result, err := auth.Services().Org.ListMembers(ctx, api.ListMembersInput{
-    OrgID: orgID, ActorID: callerUserID, Offset: 0, Limit: nil, // nil = default 20; &0 = unlimited
+    OrgID: orgID, ActorID: callerUserID, Offset: 0, Limit: 0, // 0 = the default 20; at most 100
     OrderBy: api.OrgMemberSortName, OrderDirection: api.SortAscending,
 })
 // result.Members, result.Limit, result.Offset
@@ -423,7 +419,7 @@ or, from `/leave`:
 | Code | Status | Cause |
 |---|---|---|
 | `org_member_not_found` | 404 | That user isn't a member |
-| `cannot_remove_last_owner` | 400 | Target is the org's only Owner — removing (or leaving as) the last Owner is blocked so an org can never end up with zero owners |
+| `org_last_owner` | 400 | Target is the org's only Owner — removing (or leaving as) the last Owner is blocked so an org can never end up with zero owners |
 
 ---
 
@@ -474,7 +470,7 @@ Auth: org admin — except granting or revoking `owner`, which requires the call
 | `invalid_role` | 400 | `role` isn't `owner`/`admin`/`member` |
 | `org_member_not_found` | 404 | Target isn't a member |
 | `org_forbidden` | 403 | Caller is an Admin (not Owner) trying to grant or revoke `owner` |
-| `cannot_remove_last_owner` | 400 | Target is the sole Owner and the new role isn't `owner` |
+| `org_last_owner` | 400 | Target is the sole Owner and the new role isn't `owner` |
 
 ---
 
@@ -545,7 +541,7 @@ auth.HandleOrg(mux, "GET /projects/{projectID}", getProject,
     goauth.ActiveOrgRole(domain.OrgRoleMember))
 ```
 
-`HandleOrg` applies the complete browser chain of `Auth.Handle`, including the route's preflight, and runs the guard after authentication. It returns `no_active_org` (400) if the session has no active org and `org_forbidden` (403) if its role is below the required role. For a route that names the tenant in an `{orgID}` path segment, use `goauth.OrgRole(role)` with the same handler signature instead. With granular org permissions enabled, use `goauth.OrgPermission(key)` or `goauth.ActiveOrgPermission(key)` for live permission enforcement.
+`HandleOrg` applies the complete browser chain of `Auth.Handle`, including the route's preflight, and runs the guard after authentication. It returns `active_org_required` (400) if the session has no active org and `org_forbidden` (403) if its role is below the required role. For a route that names the tenant in an `{orgID}` path segment, use `goauth.OrgRole(role)` with the same handler signature instead. With granular org permissions enabled, use `goauth.OrgPermission(key)` or `goauth.ActiveOrgPermission(key)` for live permission enforcement.
 
 <Callout type="warning" title="Org authorization does not rewrite your SQL">
   `OrgScope` makes the tenant binding an explicit handler and repository argument, but go-auth cannot inject `org_id` into queries issued by your application. Every read, update, and delete of tenant-owned data must include `scope.OrgID` in its predicate. Filtering only by a caller-controlled resource ID can expose another tenant's row, even when this middleware authorized the request itself.
@@ -701,8 +697,8 @@ Auth: any authenticated user — the invited person has to already have (or just
 
 | Code | Status | Cause |
 |---|---|---|
-| `invalid_code` | 400 | `code` was empty |
-| `org_invite_expired` | 400 | Code doesn't match any invite, or matches one that's already been claimed or has expired — all three collapse to this one code |
+| `code_required` | 400 | `code` was empty |
+| `org_invite_expired` | 410 | Code doesn't match any invite, or matches one that's already been claimed or has expired — all three collapse to this one code |
 | `org_invite_email_mismatch` | 400 | The authenticated caller's email doesn't match the invite's — log in (or sign up) as the invited address first |
 
 ---
@@ -745,7 +741,7 @@ Auth: org admin. `rawCode` is never present here (see [Creating an invite](#crea
 | `orderBy` | `created_at`, `expires_at`, `email`, `role` | `created_at` | An explicitly supplied unsupported value is a **400**. |
 | `orderDirection` | `asc`, `desc` | `desc` | An explicitly supplied unsupported value is a **400**. The default is newest first. |
 | `offset` | integer | `0` | |
-| `limit` | integer | `20` | Omit for the default page of 20. **`limit=0`** is explicit unlimited — every invite for the org, in one response. Other values are capped at `100`. See the `limit=0` callout under [List your orgs](#list-your-orgs--get-authorgs) — same semantics here. |
+| `limit` | integer | `20` | 1–100, default 20. See [paging](../routes/index.mdx#paging). |
 
 ```json
 {
@@ -786,7 +782,7 @@ curl "https://api.myapp.com/auth/orgs/a1b2.../invites/count?status=pending&searc
 ```go
 status := "pending"
 result, err := auth.Services().OrgInvite.ListOrgInvites(ctx, api.ListOrgInvitesInput{
-    OrgID: orgID, ActorID: callerUserID, Offset: 0, Limit: nil, // nil = default 20; &0 = unlimited
+    OrgID: orgID, ActorID: callerUserID, Offset: 0, Limit: 0, // 0 = the default 20; at most 100
     Status: &status, OrderBy: api.OrgInviteSortCreatedAt, OrderDirection: api.SortDescending,
 })
 // result.Invites, result.Limit, result.Offset
@@ -816,7 +812,7 @@ or:
 { "message": "Invite deleted" }
 ```
 
-Delete here is a hard delete of the invite record — distinct from revoking a self-service signup invite (see [Routes → Invites](../routes/auth.mdx#get-invite-info)), which is a different feature with its own soft-cancel semantics.
+Delete here is a hard delete of the invite record — distinct from revoking a self-service signup invite (see [Revoke invite](../routes/admin.mdx#revoke-invite)), which is a different feature with its own soft-cancel semantics.
 
 ---
 

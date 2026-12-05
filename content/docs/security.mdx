@@ -72,19 +72,19 @@ edge protection in place. See [password work limits](./configuration.mdx#passwor
 
 ### Compatibility and migration
 
-Character policy is separate from algorithm limits. Bcrypt's **72-byte** bound is checked before hashing and excess input returns `weak_password`. It does not constrain Argon2id. With password peppering, the bound applies after preprocessing, to the fixed 44-byte HMAC/base64 representation. Custom hashers can declare a bound through `port.PasswordInputLimiter`; the startup probe respects it. Typed-nil hashers and negative input limits fail configuration instead of being invoked. Startup rejects a minimum that cannot fit a known unpeppered input limit, or a hasher too narrow for the pepper representation. Login verification never applies the current write policy to existing hashes; a legacy Argon2id password can still log in after switching new writes to bcrypt, even when it cannot be rehashed into bcrypt.
+Character policy is separate from algorithm limits. Bcrypt's **72-byte** bound is checked before hashing and excess input returns `password_weak`. It does not constrain Argon2id. With password peppering, the bound applies after preprocessing, to the fixed 44-byte HMAC/base64 representation. Custom hashers can declare a bound through `port.PasswordInputLimiter`; the startup probe respects it. Typed-nil hashers and negative input limits fail configuration instead of being invoked. Startup rejects a minimum that cannot fit a known unpeppered input limit, or a hasher too narrow for the pepper representation. Login verification never applies the current write policy to existing hashes; a legacy Argon2id password can still log in after switching new writes to bcrypt, even when it cannot be rehashed into bcrypt.
 
-Stored hashes select their verifier by their own format prefix (`$2a$`, `$2b$`, `$argon2id$`, and similar), never by blindly trying whichever hasher is current. The registry always includes the current implementation plus built-in bcrypt and Argon2id verifiers, so switching between those algorithms does not break existing users' logins. An unknown or corrupted prefix fails closed: no verifier is guessed and the current hasher is never used as a fallback. The condition is logged for operators, while the caller receives the ordinary `invalid_credentials` response so a damaged row does not become an account-enumeration oracle.
+Stored hashes select their verifier by their own format prefix (`$2a$`, `$2b$`, `$argon2id$`, and similar), never by blindly trying whichever hasher is current. The registry always includes the current implementation plus built-in bcrypt and Argon2id verifiers, so switching between those algorithms does not break existing users' logins. An unknown or corrupted prefix fails closed: no verifier is guessed and the current hasher is never used as a fallback. The condition is logged for operators, while the caller receives the ordinary `credentials_invalid` response so a damaged row does not become an account-enumeration oracle.
 
 ### Password pepper and rehashing
 
 Password peppering is off by default. `WithPasswordHashing`'s `Pepper` enables a versioned keyring. For a versioned row, go-auth first computes `base64(HMAC-SHA256(passwordPepperKey, password))`; bcrypt or Argon2id then hashes that fixed-length value.
 
-Pepper selection is explicit, not trial-based. `users.password_pepper_version = NULL` means the row is unpeppered and the KDF receives the raw candidate; a non-zero value selects exactly one key from `PasswordPepperConfig.Keys` before the same prefix-selected KDF runs. This makes verification O(1) regardless of keyring size and gives wrong passwords the same public `invalid_credentials` shape. An unavailable version fails closed and performs a dummy comparison through the real stored KDF and parameters when parseable, or through the real current KDF when the stored hash is malformed; it never falls back to another pepper or to the raw password.
+Pepper selection is explicit, not trial-based. `users.password_pepper_version = NULL` means the row is unpeppered and the KDF receives the raw candidate; a non-zero value selects exactly one key from `PasswordPepperConfig.Keys` before the same prefix-selected KDF runs. This makes verification O(1) regardless of keyring size and gives wrong passwords the same public `credentials_invalid` shape. An unavailable version fails closed and performs a dummy comparison through the real stored KDF and parameters when parseable, or through the real current KDF when the stored hash is malformed; it never falls back to another pepper or to the raw password.
 
 After a successful comparison, go-auth checks the stored pepper version, algorithm, and self-described KDF parameters against the current configuration. An older pepper version (including `NULL`), legacy algorithm, changed Argon2id/scrypt/PBKDF2 parameter block, or bcrypt cost change triggers rehash-on-login. The password is hashed through the current configuration and both hash and version are replaced. The update is guarded by both old values, so a concurrent password reset or change wins instead of being overwritten. A stored pepper version greater than this node's current version is never downgraded, which keeps rolling deployments safe once the future key has been preloaded. A hashing or persistence failure is logged and leaves the verified login usable; the unchanged row is eligible for another upgrade attempt on its next successful login. There is no batch migration.
 
-Login uses a real-KDF dummy comparison for missing emails and OAuth-only accounts before returning `invalid_credentials`. The dummy uses the configured algorithm and parameters through the same password pipeline, including when password peppering is enabled. Missing emails, OAuth-only accounts, wrong passwords, and unsupported stored prefixes share the same public error contract. Public forgot-password and verification-resend requests enqueue the same address-and-operation record before any account lookup. Account checks, token generation, rendering, and email delivery happen in a background worker, outside the public response path.
+Login uses a real-KDF dummy comparison for missing emails and OAuth-only accounts before returning `credentials_invalid`. The dummy uses the configured algorithm and parameters through the same password pipeline, including when password peppering is enabled. Missing emails, OAuth-only accounts, wrong passwords, and unsupported stored prefixes share the same public error contract. Public forgot-password and verification-resend requests enqueue the same address-and-operation record before any account lookup. Account checks, token generation, rendering, and email delivery happen in a background worker, outside the public response path.
 
 Successful public recovery responses acknowledge queue acceptance, not delivery or account existence. Queue failures return `internal_error` for every valid address; a missing mailer returns `email_not_configured` before account lookup. The worker skips missing accounts, passwordless accounts for password reset, and already-verified accounts for verification. The queue stores no raw token or code.
 
@@ -96,15 +96,17 @@ Every code a user types comes from `crypto/rand`. Two-factor codes are six digit
 
 Use a numeric keypad for 2FA and a full keyboard for the other codes. The shorter 2FA code has a five-guess lineage cap; the longer codes provide more entropy where attempt caps are thinner or absent.
 
+Codes are stored as HMAC-SHA256 under the OTP pepper, never in plaintext. A six-digit code is hashed together with the ID of the row that holds it, and every flow that takes one also names that row (the challenge ID), so the stored value is unique even when two live challenges draw the same code. The eight-character email-verification code is the exception that is looked up by its hash alone, which its 32^8 code space makes safe.
+
 ## Sessions and tokens
 
-Password-authenticated session and challenge issuance rechecks the verified hash, pepper version, and authentication requirements under a user-row lock. A concurrent password reset/change either revokes the newly issued session/challenge or causes the stale login to return `invalid_credentials`. 2FA token consumption, session creation, last-login update, and the verification audit event commit in one transaction under that same user lock. Delivery of a challenge email happens after the challenge transaction commits and cannot recreate a challenge deleted by a password replacement.
+Password-authenticated session and challenge issuance rechecks the verified hash, pepper version, and authentication requirements under a user-row lock. A concurrent password reset/change either revokes the newly issued session/challenge or causes the stale login to return `credentials_invalid`. 2FA token consumption, session creation, last-login update, and the verification audit event commit in one transaction under that same user lock. Delivery of a challenge email happens after the challenge transaction commits and cannot recreate a challenge deleted by a password replacement.
 
 Every session issues two opaque tokens, a session token and a refresh token, each containing 32 cryptographically random bytes (`crypto/rand`), hex-encoded by the default generator. Admin credentials additionally carry a context prefix. Only the SHA-256 hash of the complete credential is written to the database; the built-in HTTP handlers deliver raw tokens through `Set-Cookie`, while programmatic creation and rotation return them once to the caller for its own transport. A leaked database dump does not hand over live sessions.
 
 Refresh tokens rotate on every use: presenting one invalidates it and issues a new one. A short **grace window** (default 5s) tolerates requests racing to refresh the same token: the previous token then authenticates the request as the session already rotated, without issuing credentials, and only while that session is still live. A previous token presented after the window revokes the session as suspected replay. With only a refresh cookie, for example after the browser drops an expired session cookie, the auth middleware refreshes the same way. Sessions additionally support an idle timeout (default 7d), a refresh-token expiry counted from sign-in and not extended by rotation (default 30d), and an optional absolute maximum lifetime from creation regardless of activity. Refresh cannot revive a session after its idle timeout, refresh expiry or maximum lifetime, and access-token validation enforces the maximum lifetime even if the access-token expiry is later.
 
-Cookies are `HttpOnly` (never exposed to JavaScript). The `Secure` flag is tri-state: left unset it derives to `true` everywhere except an HTTP public API origin in `EnvironmentDev`. `BrowserConfig.APIURL` supplies that origin, falling back to the origin of `AppConfig.BaseURL`. `goauth.SecureNever()` is allowed only in development; `SameSite=None` always requires Secure. `SameSite` defaults to `Lax`.
+Cookies are `HttpOnly` (never exposed to JavaScript). They are `Secure` everywhere except for an HTTP public API origin in `EnvironmentDev`. `BrowserConfig.APIURL` supplies that origin, falling back to the origin of `AppConfig.BaseURL`. `CookieConfig.Insecure` drops `Secure` and is allowed only in development; `SameSite=None` always requires Secure. `SameSite` defaults to `Lax`.
 
 ## CORS
 
@@ -124,11 +126,11 @@ cookies readable by JavaScript.
 
 Ordinary unsafe browser routes enforce both an exact origin allow-list and a signed double-submit token. Neither layer can be disabled. The origin comes from `Origin`, falling back to `Referer`; a mutation with neither is rejected. The effective API request origin itself is also accepted, honoring forwarded host/scheme only through configured trusted proxies. OAuth callbacks instead use their existing single-use, browser-bound OAuth state.
 
-The frontend calls `GET /auth/csrf-token` with credentials and receives `200 {"token":"..."}` and `Cache-Control: no-store`. The server sets a matching HttpOnly `_csrf` cookie, host-only at `/`. JavaScript keeps the JSON value in memory and echoes it in `X-CSRF-Token` on unsafe requests. It never reads `document.cookie` for CSRF.
+The frontend calls `GET /auth/csrf-token` with credentials and receives `200 {"token":"..."}` and `Cache-Control: no-store`. The server sets a matching HttpOnly `_csrf` cookie (`Cookies.CSRFName`), host-only at `/`. JavaScript keeps the JSON value in memory and echoes it in `X-CSRF-Token` on unsafe requests. It never reads `document.cookie` for CSRF.
 
 Tokens contain a cryptographically random nonce and an HMAC-SHA256 signature under a CSRF-specific key derived from `WithSecret`. The signed input includes a purpose prefix, a length-delimited binding, and the nonce. Before login the binding is a signed, random HttpOnly browser cookie; after login it is the stable session ID. A token from another browser or session is rejected even when its cookie and header match. Refreshing raw session credentials preserves the session binding.
 
-Authentication and credential changes (including OAuth linking/unlinking and 2FA settings) rotate the token and return its replacement through `X-CSRF-Token`, exposed by CORS. Password reset re-resolves the remaining browser/session identity after revocation. Safe requests repair missing, invalid, or stale tokens. Clients may bootstrap and retry once only for `csrf_token_missing`, `csrf_token_mismatch`, or `csrf_token_invalid`, which are middleware rejections before handler execution; do not blindly retry writes on other errors.
+Authentication and credential changes (including OAuth linking/unlinking and 2FA settings) rotate the token and return its replacement through `X-CSRF-Token`, exposed by CORS. Password reset re-resolves the remaining browser/session identity after revocation. Safe requests repair missing, invalid, or stale tokens. Clients may bootstrap and retry once only for `csrf_token_required`, `csrf_token_mismatch`, or `csrf_token_invalid`, which are middleware rejections before handler execution; do not blindly retry writes on other errors.
 
 `Auth.RequireCSRF` applies both checks to custom routes. Direct service calls do not process HTTP requests: custom handlers must use this middleware and the request-aware cookie helpers. Missing middleware signing dependencies fail closed.
 
@@ -152,9 +154,9 @@ Unlinking a provider deletes all of that user's identities under the selected pr
 
 Google and GitHub reject non-success profile HTTP responses and missing subject IDs. The shared callback also rejects nil profiles, blank subject IDs, and provider names that do not match the requested provider before any identity lookup or linking. A new OAuth account requires a valid email address. A previously linked identity can still authenticate when its current profile omits email. Invalid profiles return the generic `provider_error`.
 
-OAuth uses **PKCE** (S256) on every provider, including ones that do not strictly require it: a random 64-byte code verifier is generated per flow, its SHA-256-derived challenge is sent in the authorization request, and the verifier is only revealed at the token exchange. An intercepted authorization code is useless without it. A random, single-use **state token** is stored by hash and bound to the initiating browser with a short-lived, host-only `HttpOnly` cookie; the callback requires both copies. Reusing a state token returns `state_used`, and an expired one returns `state_expired`. Provider linking also binds the state to the exact initiating session token and validates that session again at callback.
+OAuth uses **PKCE** (S256) on every provider, including ones that do not strictly require it: a random 64-byte code verifier is generated per flow, its SHA-256-derived challenge is sent in the authorization request, and the verifier is only revealed at the token exchange. An intercepted authorization code is useless without it. A random, single-use **state token** is stored by hash and bound to the initiating browser with a short-lived, host-only `HttpOnly` cookie; the callback requires both copies. Reusing a state token returns `oauth_state_used`, and an expired one returns `oauth_state_expired`. Provider linking also binds the state to the exact initiating session token and validates that session again at callback.
 
-An OAuth-provided email is only treated as verified when the provider guarantees it. For GitHub, a non-empty public profile email specifically, since GitHub only allows verified addresses to be set as public. Linking a new provider to an existing account requires that account to already be authenticated (`unauthorized` otherwise), and unlinking is blocked (`cannot_unlink_last_provider`) if it would leave the account with no way to log in at all, with no password and no remaining linked provider.
+An OAuth-provided email is only treated as verified when the provider guarantees it. For GitHub, a non-empty public profile email specifically, since GitHub only allows verified addresses to be set as public. Linking a new provider to an existing account requires that account to already be authenticated (`unauthorized` otherwise), and unlinking is blocked (`last_sign_in_method`) if it would leave the account with no way to log in at all, with no password and no remaining linked provider.
 
 Provider-link finalization rechecks the current user, exact initiating session
 token and already-claimed state's bindings and expiry after provider exchange.
@@ -251,7 +253,7 @@ Rate limiting is on by default. An in-memory store applies tighter limits to log
 
 All frontends use the same JSON CSRF bootstrap. Sibling subdomains can keep host-only Lax cookies; different sites require secure `SameSite=None` cookies and browser support for third-party cookies. See [Deployment](./guides/deployment.mdx).
 
-**The address recorded on a session or an audit event follows the same rules.** go-auth reads `IPAddressHeader` only when the immediate peer is in `TrustedIPs`, takes the rightmost hop that is not itself a trusted proxy, and falls back to the connection address when the header is absent, untrusted, or unparseable. A client can never write its own audit trail. It differs from the rate-limit key in one way: IPv6 is not masked to a subnet, because this is a record of who connected rather than a bucket to group them into.
+**The address recorded on a session or an audit event follows the same rules.** go-auth reads `ProxyConfig.IPAddressHeader` only when the immediate peer is in `TrustedIPs`, takes the rightmost hop that is not itself a trusted proxy, and falls back to the connection address when the header is absent, untrusted, or unparseable. A client can never write its own audit trail. It differs from the rate-limit key in one way: IPv6 is not masked to a subnet, because this is a record of who connected rather than a bucket to group them into.
 
 **Both halves of the counter key are bounded**, which is what keeps the limiter from becoming an attack surface of its own. The route half is the matched route *pattern*, not the request path, so varying a path parameter cannot mint a fresh counter per request. The client half is always a parsed, normalized address: a forwarded-for header (`IPAddressHeader`) is only read when the immediate connecting peer is in your configured `TrustedIPs`, only its rightmost hop that is not itself a trusted proxy is used, and a value that does not parse as an IP is discarded in favour of the connection address rather than used as-is. A client behind no trusted proxy cannot spoof the header to reset its own limit, attribute its traffic to someone else's bucket, or grow the store with key material of its own choosing.
 
@@ -266,7 +268,7 @@ Organization self-service checks and locks the current actor membership inside t
 Every endpoint that reads or mutates a specific resource by ID checks ownership, not just authentication:
 
 - **Sessions**: revoking a session by ID returns the same `session_not_found` whether it does not exist or belongs to someone else, so one user cannot distinguish "no such session" from "that is not yours" by probing IDs.
-- **Organizations**: every `/auth/orgs/{orgID}/*` route requires membership in that specific org, and mutating routes additionally require a minimum role (`admin` to manage members/invites/settings, `owner` to delete the org or touch another owner). Demoting or removing the last owner is blocked outright (`cannot_remove_last_owner`), the same way admin management blocks removing the last admin (`last_admin`).
+- **Organizations**: every `/auth/orgs/{orgID}/*` route requires membership in that specific org, and mutating routes additionally require a minimum role (`admin` to manage members/invites/settings, `owner` to delete the org or touch another owner). Demoting or removing the last owner is blocked outright (`org_last_owner`), the same way admin management blocks removing the last admin (`last_admin`).
 - **Active organization**: selecting an active org locks the membership until the session update commits. Concurrent removal or role change then clears or updates the session scope before its own transaction commits, so a delayed selection cannot restore an old role.
 - **Admin**: with app permissions disabled, `/admin/*` checks the current `role: admin` and required session assurance. With app permissions enabled, administrative app actions check their current exact library key; all definitions are synchronized and every check requires a declaration and an enabled SQL row. Organization oversight requires the protected admin identity. Privileged direct service calls also enforce current authorization and required assurance through trusted actor/session IDs. The `goauth.Admin()` route guard always requires the protected administrator.
 
@@ -328,6 +330,29 @@ user-before-token lock order. Delivery after commit cannot recreate a revoked li
 
 Admin bans commit the ban, session deletion, and audit record together; unbanning and disabling 2FA commit their state change and audit record together. Enabling 2FA commits the enabled flag, any requested deletion of other sessions, and its audit record together. A failed revocation rolls back the state change. A failed audit write rolls it back only when the event's `EnqueueFailureMode` is fail-closed; the default fail-open policy logs/counts the failure and permits the change.
 
+## What go-auth logs
+
+The `WithLogger` logger receives user, session, invite and organization IDs,
+error codes, and client IPs (listed below). It never receives an email
+address: a test fails the build if a log call passes one. When an asynchronous
+email delivery fails for good, the log names only the recipient's domain
+(`to_domain=example.com`).
+
+Three things can still carry personal data into your logs:
+
+- **Client IPs** on `user logged in`, `admin logged in`, `login failed` and
+  `rate limit store error`. Under the GDPR an IP address is personal data;
+  logging the source of authentication attempts is standard security
+  practice, but declare it.
+- **Error text from other systems.** go-auth logs errors as returned, and an
+  SMTP server's rejection can quote the recipient address.
+- **The [audit logger sink](./guides/audit-logs.mdx#built-in-logger-sink)**, if
+  you add it: audit events for a sign-in before the account is known carry
+  the submitted address in `metadata.email`.
+
+The development log mailer prints whole messages, including codes and
+addresses; `NewConfig` refuses it outside development.
+
 ## Secrets
 
 Startup validates the complete cloned configuration after resolving defaults and before deriving any key. A previously successful `NewConfig` call does not authorize later changes that weaken the root secret, violate browser transport or CSRF requirements, or violate other configuration requirements.
@@ -342,7 +367,7 @@ Rotating `WithSecret` invalidates every outstanding CSRF token and 2FA challenge
 
 Password peppering is optional defense in depth against a database-only disclosure; bcrypt or Argon2id remains mandatory underneath it. Enable it with `WithPasswordHashing(PasswordHashingConfig{Pepper: PasswordPepperConfig{...}})`, using at least 32 bytes of independently generated secret material per version, stored outside the password database and separately from `WithSecret`. Omitting `Pepper` leaves passwords unpeppered and skips the HMAC operation entirely. Selecting a current version whose key is missing or empty fails configuration at startup, so an unset environment variable cannot silently weaken a deployment that intended to opt in.
 
-All instances must receive the same version-to-secret mapping. Key derivation is pure and deterministic and introduces no boot time or other per-process state, so password peppering has no rotation-timestamp field. `SecurityConfig.SecretRotatedAt` instead records when the current application secret (`WithSecret`) became active. It classifies older short-lived codes and has no role in password verification.
+All instances must receive the same version-to-secret mapping. Key derivation is pure and deterministic and introduces no boot time or other per-process state, so password peppering has no rotation-timestamp field. `Secret.RotatedAt` instead records when the current application secret (`WithSecret`) became active. It classifies older short-lived codes and has no role in password verification.
 
 New registration, invite registration, set-password, and admin-created users pass through the same password pipeline and persist its current version beside the hash. Password change and reset normally use that version too, but an older rolling-deploy node preserves the row's higher version when it has the preloaded key; if that key is unavailable, hashing fails closed instead of falling back to a lower version. Existing `NULL` rows verify unpeppered and then use the same guarded rehash path described under [Password hashing and hasher migration](#password-hashing-and-hasher-migration). Versioned rows select one exact historical key; verification never loops over the keyring.
 
@@ -356,11 +381,11 @@ Password-confirmed deletion performs the KDF before acquiring locks, then
 rechecks that exact password hash, pepper version and authentication metadata
 under the coordinator's account-mutation guard. A password change/reset or
 authentication-state change that wins that race rejects the stale deletion as
-`invalid_credentials`; a current ban returns `user_banned`. The recheck precedes
+`credentials_invalid`; a current ban returns `user_banned`. The recheck precedes
 all membership, counter, session and user deletion writes and their audit event.
 
 
-`New()` validates distinct stored versions whenever a keyring is configured. The database ping and stored-version query share the configurable startup deadline (default 10 seconds), so an unavailable database fails construction instead of leaving startup blocked indefinitely. Never replace key material under an existing version. Losing a referenced key locks out those rows; if a pepper is compromised, forced password resets may still be appropriate because rotating it cannot revoke an attacker's copy of the leaked database and old key. `SecurityConfig.SecretRotatedAt` cannot solve that: a timestamp can classify a short-lived OTP as stale but cannot recreate password-verification key material. See [OWASP's password pepper guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#peppering) before opting in.
+`New()` validates distinct stored versions whenever a keyring is configured. The database ping and stored-version query share the startup deadline (the context passed to `New`, or ten seconds when it has none), so an unavailable database fails construction instead of leaving startup blocked indefinitely. Never replace key material under an existing version. Losing a referenced key locks out those rows; if a pepper is compromised, forced password resets may still be appropriate because rotating it cannot revoke an attacker's copy of the leaked database and old key. `Secret.RotatedAt` cannot solve that: a timestamp can classify a short-lived OTP as stale but cannot recreate password-verification key material. See [OWASP's password pepper guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#peppering) before opting in.
 
 Set-password confirmation also requires the stored password hash to be NULL when writing. If a distinct live code or another credential write installed a password first, the losing confirmation rolls back its code claim and leaves that password unchanged.
 
@@ -371,43 +396,86 @@ code's lifetime. The user's current email must match the address proved by the
 code. Token consumption and password installation join the same transaction,
 including an existing caller transaction; outer rollback restores both rows.
 
-## Secret rotation and the OTP pepper timestamp
+## Secret rotation
 
-Rotating `WithSecret` changes its derived OTP pepper. Codes hashed under the old pepper can no longer verify. Record the UTC moment the new application secret became active in `SecurityConfig.SecretRotatedAt`. Include it in your existing `WithSecurity` call alongside your other settings; each call replaces the whole group. For example, these options use the default security policy and record a rotation:
+`WithSecret` derives purpose-separated keys for short-lived values: CSRF tokens,
+OAuth sign-ins in progress, emailed codes, 2FA challenge bindings and the Redis
+cache namespace, plus the encryption of stored OAuth provider tokens. Session
+cookies are hashed without it, so changing the secret signs no one out, and
+password hashes are unaffected; password peppering uses its own versioned keys
+under `WithPasswordHashing`.
+
+### Planned rotation
+
+Deploy the new secret as `Current` and the old one as `Previous` on every
+instance:
 
 ```go
-goauth.WithSecret(os.Getenv("AUTH_SECRET")),
-goauth.WithSecurity(goauth.SecurityConfig{
-    PasswordPolicy: domain.PasswordPolicy{ // optional; all-zero selects defaults
-        MinLength:        8,     // optional, default 8
-        MaxLength:        128,   // optional, default 128
-        RequireLetter:    true,  // optional; default true for an all-zero policy
-        RequireUppercase: false, // optional; default false for an all-zero policy
-        RequireDigit:     true,  // optional; default true for an all-zero policy
-        RequireSpecial:   false, // optional; default false for an all-zero policy
-    },
-    AllowEmailChange: false, // optional, default false
-    AllowHTTPURLs: nil,      // optional, default nil: allow HTTP only in development
-    SecretRotatedAt: time.Date(2026, 9, 11, 18, 0, 0, 0, time.UTC), // optional, default zero
+goauth.WithSecret(goauth.Secret{
+    Current:  os.Getenv("AUTH_SECRET"),
+    Previous: os.Getenv("AUTH_SECRET_PREVIOUS"),
 }),
 ```
 
-`SecretRotatedAt` is metadata: setting it does not rotate any key. There is no separate OTP-pepper timestamp or password-pepper timestamp. Password pepper rotation uses `WithPasswordHashing`'s versioned `Pepper` keys independently of `WithSecret`.
+Everything new is signed and encrypted with `Current`. CSRF tokens, OAuth states,
+emailed codes, 2FA bindings, email-change requests and stored provider tokens made
+with `Previous` keep verifying, so nothing a user started before the rotation
+breaks. Remove `Previous` once your longest code or challenge lifetime has passed;
+a day covers the defaults. After that, a browser still holding an old CSRF token
+gets `csrf_token_invalid` once and fetches a new one, and provider tokens stored
+before the rotation stay unreadable until that user's next OAuth sign-in. The Redis
+cache moves to a new namespace immediately; misses fall back to SQL.
 
-Pre-rotation 2FA codes return `two_factor_code_expired`; set-password and
-delete-account codes return their expiry errors. Those flows locate the stored
-challenge by ID or account before checking its creation time, without comparing
-the submitted code or consuming its attempt budget.
+### Rotating away from a leaked secret
 
-Email verification has a different lookup: it hashes the submitted code with the
-**current** pepper before finding a row. After an actual pepper change, an old
-code cannot locate its old hash and returns `code_invalid`, even with the
-rotation timestamp configured. Request a fresh verification code for that
-response as well. Resends generate codes under the live pepper. Leaving the
-timestamp unset disables timestamp-based expiry classification; invalid-code
-errors still reject codes that no longer match the current pepper.
+Deploy only the new secret, with `RotatedAt` set to the moment it took over:
 
-This value **must be identical on every instance** behind a load balancer: it is a shared fact about when rotation happened, not a per-process observation. Source it the way you source the secret itself: one environment variable (or secrets-manager entry) read by all instances, never per-instance config files that can drift. Two instances holding different timestamps disagree per-request about whether the same code is stale, which is exactly the failure this mechanism exists to prevent. Stating "issued before last rotation" in a response is not an information leak: it reveals no keyspace bits, confirms no account existence, and the stale branch performs no comparison an attacker could oracle.
+```go
+goauth.WithSecret(goauth.Secret{
+    Current:   os.Getenv("AUTH_SECRET"),
+    RotatedAt: rotatedAt, // the same UTC value on every instance
+}),
+```
+
+Nothing signed with the leaked secret is accepted. An emailed code issued before
+`RotatedAt` that verifies with no configured secret is answered as expired, so the
+user requests a new one instead of retyping it, and the attempt is not counted:
+set-password and delete-account codes return their expiry errors, and email-change
+requests return `email_change_expired`. 2FA settings and OAuth-invite codes are
+rejected as invalid without counting an attempt. Email verification looks a code
+up by its hash, so an old code returns `code_invalid`. A 2FA sign-in in progress
+fails at its browser binding, also with `code_invalid`; the user signs in
+again. Without `RotatedAt`, these codes are ordinary mismatches.
+
+`RotatedAt` is metadata: setting it does not rotate any key. It **must be identical
+on every instance** behind a load balancer, because it is a shared fact about when
+rotation happened, not a per-process observation. Source it the way you source the
+secret itself: one environment variable or secrets-manager entry read by all
+instances, never per-instance files or boot time. Answering "issued before the
+last rotation" is not an information leak: it reveals no key material and confirms
+no account.
+
+## Email addresses
+
+Every address go-auth stores is trimmed and lowercased, and must be a bare
+`name@domain` of at most 254 bytes. That covers registration, admin-created
+users, signup and organization invites, email change, `SeedAdmin`, test
+fixtures and OAuth profiles. A display name, a comment, angle brackets, a
+quoted local part, whitespace, a control character or an invisible formatting
+character (a zero-width space, a bidi override) is refused with
+`invalid_email`. An OAuth sign-in that would create an account from a profile
+address of that kind fails with `provider_error`. Public forgot-password and verification-resend requests
+drop such an address silently, as they do any invalid one.
+
+The parser go-auth uses accepts all of those forms, but the mailbox it
+delivers to can differ from the text: `attacker@evil.com (ceo@corp.com)` is
+delivered to `attacker@evil.com`. Storing that text would let someone verify
+an account that displays another person's address, or register a second
+account for a mailbox that already has one, since uniqueness compares the
+stored text. Releases before v0.5.7 stored such addresses. To find any
+already stored, look in `users.email` for `<`, `>`, `(`, `)`, `"`, `,`,
+whitespace or control characters. go-auth does not rewrite them; decide per
+account.
 
 ## Profile and email-verification writes
 
@@ -445,7 +513,7 @@ This library handles auth-specific correctness. It does not, and cannot, cover:
 - **Secret storage**: where `AUTH_SECRET`, SMTP credentials, and OAuth client secrets live (a secrets manager vs. a plain environment variable) is a deployment decision the library does not make for you.
 - **DDoS/edge protection**: the built-in rate limiter protects application-level endpoints from abuse; it is not a substitute for a CDN or WAF against volumetric attacks.
 - **Dependency and Go-version hygiene**: keeping the module and its transitive dependencies patched is an ordinary maintenance task like any other Go project.
-- **Multi-instance rate-limit consistency**: the default in-memory `Store` is per-process; running multiple instances behind a load balancer needs `WithRateLimitStore` pointed at a shared store (Redis, etc.) for limits to apply globally rather than per-instance.
+- **Multi-instance rate-limit consistency**: the default in-memory `Store` is per-process; running multiple instances behind a load balancer needs `RateLimitConfig.Store` set to a shared store, or Redis `RateLimits`, for limits to apply globally rather than per-instance.
 - **Tenant-owned application queries**: organization middleware authorizes membership and role, but it cannot rewrite SQL issued by the consuming application. Use `Auth.HandleOrg` or `Auth.ProtectOrg` so the authorized `goauth.OrgScope` is a required handler argument, pass that complete scope into repository methods, and include `scope.OrgID` in every tenant-owned read, update, and delete predicate. A query filtered only by resource ID can become a cross-tenant disclosure even though the route itself was authenticated.
 - **URL-borne token leakage on your landing pages**: password-reset, invite, and org-invite links embed the raw high-entropy token in the query string (`?token=...`), the conventional approach and not a defect by itself, but it carries the standard risks of any URL-borne secret: `Referer` leakage if the landing page loads third-party resources, and retention in browser history/autocomplete and server/proxy access logs. Set `Referrer-Policy: no-referrer` (or `same-origin`) on the pages that read these tokens, and consider stripping the token from the visible URL (e.g. `history.replaceState`) once you have read it client-side. There is no library-side mitigation for this: go-auth issues the token and the link; what the browser does with the URL after that is your frontend's call.
 

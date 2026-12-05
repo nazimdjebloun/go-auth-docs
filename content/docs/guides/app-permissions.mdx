@@ -14,7 +14,7 @@ var ReadProjects = permission.App("app.projects.read", "Read projects", "View pr
 
 // Include in your NewConfig options:
 goauth.WithAppPermissions(goauth.AppPermissionsConfig{
-    Enable: true, EnableManagementHTTP: true, DefaultRoleSlug: "user",
+    Enabled: true, EnabledManagementHTTP: true, DefaultRoleSlug: "user",
     Permissions: []permission.AppPermission{ReadProjects},
 }),
 ```
@@ -56,12 +56,11 @@ func appPermissions() []permission.AppPermission {
 // and application options. Do not call WithAppPermissions once per feature:
 // each call replaces the section rather than appending to it.
 goauth.WithAppPermissions(goauth.AppPermissionsConfig{
-    Enable: true,
-    EnableManagementHTTP: true,
+    Enabled: true,
+    EnabledManagementHTTP: true,
     DefaultRoleSlug: "user",
     Permissions: appPermissions(),
 }),
-goauth.WithStartupTimeout(30 * time.Second), // optional; default is 10s
 ```
 
 Here new accounts receive the global built-in `user` role because of
@@ -95,9 +94,9 @@ var (
 )
 
 // Include both options in NewConfig:
-goauth.WithOrganizations(goauth.OrganizationConfig{Enable: true}),
+goauth.WithOrganizations(goauth.OrganizationConfig{Enabled: true}),
 goauth.WithOrgPermissions(goauth.OrgPermissionsConfig{
-    Enable: true, EnableManagementHTTP: true,
+    Enabled: true, EnabledManagementHTTP: true,
     Permissions: []permission.OrgPermission{ViewOrgProjects, EditOrgProjects, ExportOrgData},
 }),
 ```
@@ -114,7 +113,7 @@ rules never restore grants during later syncs.
 
 Apply migration revision 6 with the standalone migration runner before `New`. Startup synchronizes definitions but does not initialize privileged identities.
 
-Create the first protected administrator using `seed-admin --app-permissions`, or call `InitializeAppPermissions(ctx, api.InitializeAppPermissionsInput{AdministratorUserID:id})` for an eligible existing setup account. This remains a trusted operation without an HTTP endpoint. New accounts receive the configured enabled `DefaultRoleSlug` within their registration/invite/OAuth transaction. Missing initialization/default role fails account creation. Existing accounts are not reassigned by sync.
+Create the first protected administrator with [`SeedAdmin`](./admin.mdx#creating-the-first-admin), or call `InitializeAppPermissions(ctx, api.InitializeAppPermissionsInput{AdministratorUserID:id})` for an eligible existing setup account. This remains a trusted operation without an HTTP endpoint. New accounts receive the configured enabled `DefaultRoleSlug` within their registration/invite/OAuth transaction. Missing initialization/default role fails account creation. Existing accounts are not reassigned by sync.
 
 ## Catalog lifecycle and defaults
 
@@ -126,7 +125,7 @@ A missing declaration denies access in that binary, including protected administ
 
 Startup sync first compares a persisted catalog fingerprint covering the library release version and the merged built-in/developer catalog, including scope, key, name, description and `DefaultFor`. An unchanged catalog takes no mutation locks and writes nothing. A changed catalog runs in one transaction, in sorted scope/key order, under the existing users-first guard and a dedicated catalog lock, then rechecks the fingerprint so concurrent identical boots apply it once. It works before authorization initialization. It never deletes rows, marks orphans, or changes `is_enabled`. Mixed-version processes may update metadata but cannot remove another version's definitions or grants. Each process checks its own registry.
 
-Startup sync shares the configurable construction deadline with database/schema/service setup (`WithStartupTimeout`, default 10 seconds). Existing-org defaults use set-based SQL inserts, with cost proportional to matching roles. Timeout rolls the whole sync back and fails startup; audit workers and owned stores are stopped. For a large installation, run the application's own provisioner with `goauth.SyncPermissions(ctx, cfg)` and a longer context before `New(ctx, cfg)`. The stock CLI cannot discover application declarations.
+Startup sync shares the startup deadline (the context passed to `New`, or ten seconds when it has none) with database/schema/service setup. Existing-org defaults use set-based SQL inserts, with cost proportional to matching roles. Timeout rolls the whole sync back and fails startup; audit workers and owned stores are stopped. For a large installation, run the application's own provisioner with `goauth.SyncPermissions(ctx, cfg)` and a longer context before `New(ctx, cfg)`. The stock CLI cannot discover application declarations.
 
 ## Built-in role policy
 
@@ -163,7 +162,7 @@ Checks reload roles/grants from SQL. Redis caches session snapshots only after a
 
 List definitions and edit role grants through the retained [route reference](../routes/authorization.mdx). Lists include stale SQL rows for review. Role grant replacement sends `If-Match: "<revision>"`; assignments keep their role and assignment revisions in JSON. Protected identities and delegation bounds are checked again in the service transaction. Client access responses are informational and preserve `isFullAccess`, `permissionKeys`, `assignmentRevision` and `revision`; they never authorize backend work.
 
-For initial provisioning that exceeds the configured constructor budget, use the package function `goauth.SyncPermissions(ctx, cfg)` with a longer context **before** `New(ctx, cfg)`. It validates the same declarations, checks the already-migrated schema, opens/closes only owned SQL resources, and starts no workers or HTTP. `auth.SyncPermissions(ctx)` remains available on an existing instance. Access-response management revisions do not cover catalog sync or direct operational SQL changes and must not be used as a complete cache cursor.
+For initial provisioning that needs longer than the startup deadline, use the package function `goauth.SyncPermissions(ctx, cfg)` with a longer context **before** `New(ctx, cfg)`. It validates the same declarations, checks the already-migrated schema, opens/closes only owned SQL resources, and starts no workers or HTTP. `auth.SyncPermissions(ctx)` remains available on an existing instance. Access-response management revisions do not cover catalog sync or direct operational SQL changes and must not be used as a complete cache cursor.
 
 Startup always warns with the keys of declared, installed definitions whose operational `is_enabled` is false, including on the fingerprint fast path. Permission lists expose the state, and checks deny and warn if such a row is encountered. Sync never enables it automatically.
 

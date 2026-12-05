@@ -35,44 +35,46 @@ the default admin requirement; global and per-user requirements still apply.
 Custom roles with delegated administrative permissions follow user MFA settings.
 
 <Callout type="warn" title="Bootstrapping the first admin">
-  Every admin-management endpoint below requires an admin session to call — including `POST /admin/users`. That's a chicken-and-egg problem for the very first admin: there's no API route that creates one from nothing. Use the `goauth seed-admin` CLI command — see [Creating the first admin](#creating-the-first-admin) below.
+  Every admin-management endpoint below requires an admin session to call — including `POST /admin/users`. That's a chicken-and-egg problem for the very first admin: there's no API route that creates one from nothing. Create it from your application with `SeedAdmin` — see [Creating the first admin](#creating-the-first-admin) below.
 </Callout>
 
 ## Creating the first admin
 
-`goauth seed-admin` writes an admin user directly to the database, bypassing the API entirely — it's the supported answer to the chicken-and-egg problem above, so you don't have to hand-write an `UPDATE users SET role = 'admin' WHERE email = '...'` against production.
+Every admin route needs an administrator already, so your application creates the first one with `auth.Trusted().Auth.SeedAdmin`. It uses your configuration: your database, password policy, hasher and pepper, and app permissions.
 
-The standalone CLI does not load your application's `Config`, so it writes this bootstrap password as an unpeppered bcrypt row (`password_pepper_version = NULL`). In an application with versioned password peppering enabled, the first successful admin password check verifies that explicit legacy format and upgrades the row through the normal guarded rehash-on-login path before issuing the 2FA challenge or session. Until that first login, the bootstrap row has bcrypt protection but not the optional pepper layer.
+Run it from wherever your binary does one-off work, such as a `seed-admin` subcommand or a release step:
 
-Run it from your application's module after adding the CLI as a tool with `go get -tool github.com/nazimdjebloun/go-auth/cmd/goauth` (see [the goauth CLI](../installation.mdx#the-goauth-cli)):
-
-```bash
-go tool goauth seed-admin \
-  --driver postgres --dsn "$DATABASE_URL" --env prod \
-  --smtp-host smtp.example.com --smtp-from auth@example.com
+```go
+// myapp seed-admin
+auth, err := goauth.New(ctx, cfg) // the configuration your server uses
+if err != nil {
+	return err
+}
+defer auth.Close()
+_, err = auth.Trusted().Auth.SeedAdmin(ctx, api.SeedAdminInput{
+	Email:    os.Getenv("ADMIN_EMAIL"),
+	Password: os.Getenv("ADMIN_PASSWORD"),
+})
+if errors.Is(err, domain.ErrAdminExists) {
+	return nil // created on an earlier run
+}
+return err
 ```
 
-Because [admin login requires a second factor by default](#admin-login), a seeded admin who can't receive email may never be able to log in — so this command sends a **real** verification email to the address you're seeding, before writing anything to the database, and aborts with nothing written if that send fails. This check runs regardless of whether the deployment you're seeding for has set `TwoFactorConfig.DisableAdminTwoFactor` — the CLI has no way to know your running server's config, so it conservatively assumes the default (2FA on). `--driver`, `--dsn`, and `--env` are required; `--env` is `dev`, `staging`, or `prod` and controls which mailer default applies.
+| Field | Notes |
+|---|---|
+| `Email` | Required. Stored trimmed and lower-case. |
+| `Password` | Must satisfy the password policy from `WithSecurity`. It is hashed with your hasher and current pepper. |
+| `Name` | Defaults to the part of `Email` before the `@`. |
+| `Force` | Adds an administrator when one already exists. Without it, `SeedAdmin` returns `domain.ErrAdminExists`, so running it again is harmless. |
 
-That email is fixed HTML-and-text content with no app name, links, or configurable parts — it lives in `cmd/goauth/cmd/seed_admin_email.go` and, unlike the library's emails, does not go through `TemplateProvider`. A compiled CLI has no way to accept a custom provider from an operator, so there is nothing to swap.
+The account is verified and has the `admin` role. With [app permissions](./app-permissions.mdx#bootstrap), the first administrator initializes them, and later ones get the protected admin role. Each call records one `admin.user.created` audit event with `source: "seed"`.
 
-| Input | Flag | Env var | Notes |
-|---|---|---|---|
-| Admin email | — | `ADMIN_EMAIL` | Prompted for interactively if unset and stdin is a TTY; a hard error otherwise. |
-| Admin password | — | `ADMIN_PASSWORD` | Validated against the default password policy if set. Otherwise prompted (hidden input) with fallback to a strong auto-generated password, printed once and never shown again. |
-| SMTP config | `--smtp-host`, `--smtp-port`, `--smtp-from`, `--smtp-user`, `--smtp-pass`, `--smtp-tls` | `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_USER`, `SMTP_PASS`, `SMTP_TLS` | Required unless `--env dev` (see below) or `--skip-mailer-check`. The port defaults to 587; an explicit flag overrides `SMTP_PORT`. Invalid or out-of-range ports fail before seeding. |
-| Force non-interactive | `--non-interactive` | — | Missing `ADMIN_EMAIL` fails immediately instead of prompting — for CI. |
-| Skip the mailer send | `--skip-mailer-check` | — | Still builds a mailer if SMTP config is present; just doesn't require the send to succeed. Prints a loud warning either way. |
-| Allow a second admin | `--force` | — | Without it, seeding refuses outright if any `role: admin` row already exists. |
+It returns `domain.ErrEmailExists` when the email is taken, and `domain.ErrSignInMethodDisabled` when `WithAuthentication` turns off password sign-in, because the administrator could not sign in with the password.
 
-**`--env dev` with no SMTP flags/env set** uses a log-only mailer instead of real SMTP — the same [`LogMailer`](../configuration.mdx#withmailer--withemail--withtemplates-required-unless-every-email-feature-is-off) `NewConfig` defaults to automatically in `EnvironmentDev`. The "verification email" is written to the command's log output instead of actually sent, so local bootstrapping needs no SMTP setup at all:
+`SeedAdmin` sends no email. [Admin sign-in](#admin-login) asks for a second factor by email, so it works once your application's mailer does.
 
-```bash
-go tool goauth seed-admin \
-  --driver sqlite --dsn ./dev.db --env dev
-```
-
-If email/password aren't supplied and stdin is a TTY, both are prompted for; otherwise both auto-generate or error per the table above. The command refuses to write anything to the database if the mailer send fails or if an admin already exists without `--force` — see the flag table above.
+Run it from one place, not at the startup of every replica. Concurrent runs with the same email create one account; the others get `email_exists` or `admin_exists`, or on MySQL may fail with a deadlock error that wrote nothing.
 
 ## Frontend client setup
 
@@ -117,7 +119,7 @@ If `DisableAdminTwoFactor` is true and neither global nor per-user 2FA is requir
 | Code | Status | Cause |
 |---|---|---|
 | `invalid_json` | 400 | Malformed body |
-| `invalid_credentials` | 401 | Wrong password, unknown email, an OAuth-only account with no password, **or** correct credentials for a non-admin user — all indistinguishable on purpose |
+| `credentials_invalid` | 401 | Wrong password, unknown email, an OAuth-only account with no password, **or** correct credentials for a non-admin user — all indistinguishable on purpose |
 | `user_banned` | 403 | Account is banned |
 | `email_not_configured` | 500 | No mailer configured — see the callout above |
 | `internal_error` | 500 | Session creation failure |
@@ -161,7 +163,7 @@ result, err := auth.Services().Auth.AdminLogin(ctx, api.LoginInput{
     UserAgent: r.UserAgent(),
 })
 if err != nil {
-    // wraps a *domain.AuthError — invalid_credentials covers "not an admin" too
+    // wraps a *domain.AuthError — credentials_invalid covers "not an admin" too
     return
 }
 if result.RequiresTwoFactor {
@@ -376,7 +378,7 @@ const detail = await apiRequest("GET", `/admin/users/${userId}`);
 
 ### Create a user — `POST /admin/users`
 
-Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login. Password authentication must be enabled; otherwise this password-based account-creation operation returns `503 method_disabled`.
+Creates the user **pre-verified** — `isVerified: true` from the moment it's created, no email round-trip. There's no session issued; this is admin provisioning, not a login. Password authentication must be enabled; otherwise this password-based account-creation operation returns `503 sign_in_method_disabled`.
 
 **Request body**
 
@@ -395,8 +397,8 @@ Creates the user **pre-verified** — `isVerified: true` from the moment it's cr
 |---|---|---|
 | `invalid_json` | 400 | Malformed body |
 | `name_required` | 400 | Blank name |
-| `weak_password` | 400 | Fails `PasswordPolicy` |
-| `email_already_exists` | 409 | An account with that email already exists |
+| `password_weak` | 400 | Fails `PasswordPolicy` |
+| `email_exists` | 409 | An account with that email already exists |
 | `internal_error` | 500 | Hashing or database failure |
 
 #### curl
@@ -494,7 +496,7 @@ await apiRequest("PATCH", `/admin/users/${userId}/role`, { role: "admin" });
 
 ---
 
-### Ban / unban a user — `PATCH /admin/users/{userID}/ban`, `PATCH /admin/users/{userID}/unban`
+### Ban / unban a user — `POST /admin/users/{userID}/ban`, `POST /admin/users/{userID}/unban`
 
 Banning revokes every one of that user's sessions immediately, in the same request — a banned user can't keep using an already-open tab. `AuthService.ValidateSession` also checks `IsBanned` on every request going forward, so even a session created *after* the ban (there isn't one, since sessions are revoked) or a stale in-memory session on the client would still be rejected server-side.
 
@@ -505,15 +507,15 @@ Banning revokes every one of that user's sessions immediately, in the same reque
 | Code | Status | Cause |
 |---|---|---|
 | `user_not_found` | 404 | No user with that ID |
-| `already_banned` | 400 | Ban called on an already-banned user |
-| `not_banned` | 400 | Unban called on a user who isn't banned |
+| `user_already_banned` | 400 | Ban called on an already-banned user |
+| `user_not_banned` | 400 | Unban called on a user who isn't banned |
 | `last_admin` | 400 | Ban would target the only remaining admin |
 
 #### curl
 
 ```bash
 CSRF=$(curl -fsS -H "X-GoAuth-Session: admin" https://api.myapp.com/auth/csrf-token -b admin-cookies.txt -c admin-cookies.txt | jq -r .token)
-curl -H "X-GoAuth-Session: admin" -X PATCH https://api.myapp.com/admin/users/b3f1.../ban \
+curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/users/b3f1.../ban \
   -H "X-CSRF-Token: $CSRF" \
   -c admin-cookies.txt \
   -H "Origin: https://myapp.com" \
@@ -534,7 +536,7 @@ err  = auth.Services().Admin.UnbanUser(ctx, api.UnbanUserInput{UserID: userID, A
 #### Client
 
 ```ts
-await apiRequest("PATCH", `/admin/users/${userId}/ban`);
+await apiRequest("POST", `/admin/users/${userId}/ban`);
 ```
 
 ---
@@ -932,7 +934,7 @@ Platform-admin oversight of organizations: list any org, view one regardless of 
 
 ### List organizations — `GET /admin/orgs`
 
-Query (all optional): `search` (matches name or slug), `createdAfter`, `createdBefore` (RFC3339), `orderBy` (`name` default, `created_at`, `member_count`), `orderDirection` (`asc` default, `desc`), `offset`, `limit` (omit for default `20`; `0` = unlimited; else capped at `100`).
+Query (all optional): `search` (matches name or slug), `createdAfter`, `createdBefore` (RFC3339), `orderBy` (`name` default, `created_at`, `member_count`), `orderDirection` (`asc` default, `desc`), `offset`, `limit` (1–100, default `20`; see [paging](../routes/index.mdx#paging)).
 
 **Response**: `{ "orgs": [...], "limit": 20, "offset": 0 }` — no total; use `GET /admin/orgs/count` (below).
 
@@ -1067,12 +1069,12 @@ const { count } = await apiRequest("GET", "/admin/orgs/org-123/members/count");
 
 Every org `{userID}` belongs to, filterable by the membership role. The self-service `GET /auth/orgs` only ever reads the *caller's* memberships; this reads someone else's, so it requires a platform admin. Responds 404 if `{userID}` doesn't exist. Does **not** publish an audit event — it returns org metadata the admin can already list.
 
-**Query params**: `search` (org name or slug), `role` (`owner`, `admin` or `member` — any other value is a 400, as on [every org listing](./organizations.mdx#list-your-orgs--get-authorgs)), `orderBy` (`name` default, `created_at`, `member_count`), `orderDirection` (`asc` default, `desc`), `offset`, `limit` (default 20, capped at 100; `limit=0` means unlimited, as on the other list endpoints).
+**Query params**: `search` (org name or slug), `role` (`owner`, `admin` or `member` — any other value is a 400, as on [every org listing](./organizations.mdx#list-your-orgs--get-authorgs)), `orderBy` (`name` default, `created_at`, `member_count`), `orderDirection` (`asc` default, `desc`), `offset`, `limit` (1–100, default 20, as on every list; see [paging](../routes/index.mdx#paging)).
 
 **Response**: `{ "orgs": [...], "limit": 20, "offset": 0 }` — no total; use `GET /admin/users/{userID}/orgs/count` below.
 
 <Callout type="info" title="The role filter is what makes this an offboarding tool">
-  `role=owner` answers the question you actually have before deleting an account: *which orgs would this leave ownerless?* `DELETE /admin/users/{userID}` won't tell you, and `cannot_remove_last_owner` only surfaces the problem one org at a time, after you've already started. Check this first, hand ownership over with `PATCH /admin/orgs/{orgID}/members/{userID}/role`, then delete.
+  `role=owner` answers the question you actually have before deleting an account: *which orgs would this leave ownerless?* `DELETE /admin/users/{userID}` won't tell you, and `org_last_owner` only surfaces the problem one org at a time, after you've already started. Check this first, hand ownership over with `PATCH /admin/orgs/{orgID}/members/{userID}/role`, then delete.
 </Callout>
 
 #### curl
@@ -1094,7 +1096,7 @@ result, err := auth.Services().AdminOrg.AdminListUserOrgs(ctx, api.AdminListUser
 // result.Orgs, result.Limit, result.Offset
 ```
 
-`Role` is a `*domain.OrgRole` — leave it `nil` for every role. `Limit` is a `*int` with the same `nil` / `&0` semantics as the self-service listing (see [Organizations](./organizations.mdx#list-your-orgs--get-authorgs)).
+`Role` is a `*domain.OrgRole` — leave it `nil` for every role. `Limit` is 1–100, with `0` meaning the default of 20; anything else returns `invalid_input`, as on every list (see [paging](../routes/index.mdx#paging)).
 
 ---
 
@@ -1279,7 +1281,7 @@ The raw invite code is emailed directly to `email` — it's never included in th
 
 | Code | Status | Cause |
 |---|---|---|
-| `method_disabled` | 503 | `InviteSignup` is `false` |
+| `sign_in_method_disabled` | 503 | `InviteSignup` is `false` |
 | `invalid_json` | 400 | Malformed body or invalid email |
 | `email_failed` | 500 | No mailer configured, or send failure |
 
@@ -1369,9 +1371,9 @@ const { count } = await apiRequest("GET", "/admin/invites/count?status=pending")
 
 ---
 
-### Revoke an invite — `DELETE /admin/invites/{inviteID}`
+### Revoke an invite — `POST /admin/invites/{inviteID}/revoke`
 
-Soft-cancels it — sets `status: "revoked"`. The row still exists, so it still shows up in [List invites](#list-invites--get-admininvites); an attempt to redeem it fails with `invite_already_used` instead of `invite_not_found`.
+Soft-cancels it — sets `status: "revoked"`. The row still exists, so it still shows up in [List invites](#list-invites--get-admininvites); an attempt to redeem it fails with `invite_used` instead of `invite_not_found`.
 
 **Response**: `{ "message": "Invite revoked" }`
 
@@ -1379,7 +1381,7 @@ Soft-cancels it — sets `status: "revoked"`. The row still exists, so it still 
 
 ```bash
 CSRF=$(curl -fsS -H "X-GoAuth-Session: admin" https://api.myapp.com/auth/csrf-token -b admin-cookies.txt -c admin-cookies.txt | jq -r .token)
-curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/invites/9e2c... \
+curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/invites/9e2c.../revoke \
   -H "X-CSRF-Token: $CSRF" \
   -c admin-cookies.txt \
   -H "Origin: https://myapp.com" \
@@ -1399,14 +1401,14 @@ err := auth.Services().AdminInvite.RevokeInvite(ctx, api.RevokeInviteInput{Invit
 #### Client
 
 ```ts
-await apiRequest("DELETE", `/admin/invites/${inviteId}`);
+await apiRequest("POST", `/admin/invites/${inviteId}/revoke`);
 ```
 
 ---
 
 ### Resend an invite — `POST /admin/invites/{inviteID}/resend`
 
-Only pending or expired invites can be resent. Accepted/revoked invites and a lost code-rotation race return `invite_already_used` without sending email. Resend cannot undo revocation or acceptance.
+Only pending or expired invites can be resent. Accepted/revoked invites and a lost code-rotation race return `invite_used` without sending email. Resend cannot undo revocation or acceptance.
 
 Generates a **new** code and pushes `expiresAt` out by another `InviteTTL` — the previously emailed code stops working once this succeeds, so this is "issue a fresh one," not "re-send the same email."
 
@@ -1448,7 +1450,7 @@ await apiRequest("POST", `/admin/invites/${inviteId}/resend`);
 
 ---
 
-### Permanently delete an invite — `DELETE /admin/invites/{inviteID}/hard`
+### Permanently delete an invite — `POST /admin/invites/{inviteID}/delete`
 
 Unlike revoke, this removes the row entirely — no trace left in [List invites](#list-invites--get-admininvites). Use revoke for the normal "this invite is no longer valid" case; reach for this only when the record itself shouldn't exist anymore (e.g. it was created for the wrong email).
 
@@ -1458,7 +1460,7 @@ Unlike revoke, this removes the row entirely — no trace left in [List invites]
 
 ```bash
 CSRF=$(curl -fsS -H "X-GoAuth-Session: admin" https://api.myapp.com/auth/csrf-token -b admin-cookies.txt -c admin-cookies.txt | jq -r .token)
-curl -H "X-GoAuth-Session: admin" -X DELETE https://api.myapp.com/admin/invites/9e2c.../hard \
+curl -H "X-GoAuth-Session: admin" -X POST https://api.myapp.com/admin/invites/9e2c.../delete \
   -H "X-CSRF-Token: $CSRF" \
   -c admin-cookies.txt \
   -H "Origin: https://myapp.com" \
@@ -1478,7 +1480,7 @@ err := auth.Services().AdminInvite.HardDeleteInvite(ctx, api.HardDeleteInviteInp
 #### Client
 
 ```ts
-await apiRequest("DELETE", `/admin/invites/${inviteId}/hard`);
+await apiRequest("POST", `/admin/invites/${inviteId}/delete`);
 ```
 
 ---

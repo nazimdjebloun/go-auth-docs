@@ -22,7 +22,7 @@ if err := auth.Mount(mux); err != nil {
 auth.HandleFunc(mux, "POST /widgets/{id}/publish", func(w http.ResponseWriter, r *http.Request) {
     actor, ok := middleware.Actor(r.Context())
     if !ok {
-        http.Error(w, "unauthorized", http.StatusUnauthorized)
+        auth.WriteError(w, domain.ErrUnauthorized)
         return
     }
     widgetID := r.PathValue("id")
@@ -35,10 +35,18 @@ auth.HandleFunc(mux, "POST /widgets/{id}/publish", func(w http.ResponseWriter, r
 server := &http.Server{Addr: ":8080", Handler: auth.JSONErrors(mux)}
 ```
 
-`auth.JSONErrors(mux)` is optional. ServeMux answers a path no route matches with a plain-text `404 page not found`, and a known path with the wrong method with a plain-text `405 Method Not Allowed`. Under `/auth/` and `/admin/`, the wrapper turns those into the JSON envelope, `404 {"error":"not_found",...}` and `405 {"error":"method_not_allowed",...}`, keeping the `Allow` header and adding the CORS headers so a cross-origin client can read them. It registers no routes, so your own routes and sub-routers under those prefixes keep answering, and so do redirects, `OPTIONS` requests and every path outside the prefixes. A root `/` catch-all on the mux answers every otherwise unmatched request itself, so ServeMux generates no 404 or 405 for the wrapper to convert. go-auth does not register `/auth/` or `/admin/` catch-alls of its own: one would conflict with an application's `/admin/` section and panic at startup.
+`auth.JSONErrors(mux)` is optional. ServeMux answers a path no route matches with a plain-text `404 page not found`, and a known path with the wrong method with a plain-text `405 Method Not Allowed`. Under `/auth/` and `/admin/`, the wrapper turns those into the JSON envelope, `404 {"error":"route_not_found",...}` and `405 {"error":"method_not_allowed",...}`, keeping the `Allow` header and adding the CORS headers so a cross-origin client can read them. It registers no routes, so your own routes and sub-routers under those prefixes keep answering, and so do redirects, `OPTIONS` requests and every path outside the prefixes. A root `/` catch-all on the mux answers every otherwise unmatched request itself, so ServeMux generates no 404 or 405 for the wrapper to convert. go-auth does not register `/auth/` or `/admin/` catch-alls of its own: one would conflict with an application's `/admin/` section and panic at startup.
 
-Import `github.com/nazimdjebloun/go-auth/middleware` for context access.
+Import `github.com/nazimdjebloun/go-auth/middleware` for context access and
+`github.com/nazimdjebloun/go-auth/domain` for the error values.
 `Protect` establishes identity; it cannot infer ownership of application data.
+
+`auth.WriteError(w, err)` answers an error the way go-auth's own routes do:
+the `{"error", "message"}` envelope with the status of the error's code, so a
+`code_expired` from `auth.Account(actor)` is a `410` in your route too. Any
+other error is logged and answered as `500 internal_error`, without its
+detail. `goauth.HTTPStatus(err)` returns just the status. See
+[Error Handling](../error-handling.mdx#handling-errors-programmatically).
 
 ### Other routers and pattern mismatches
 
@@ -51,7 +59,7 @@ wrapper logs an error with `pattern`, `router_pattern` (when the router sets
 `Request.Pattern`), `method` and `path`. A matching path with another method
 gets `405 Method Not Allowed`. `ProtectOrg` wraps `Protect` and behaves the
 same.
-The `WithRateLimitRoute` key uses the same pattern if a custom rate is needed.
+A `RateLimitConfig.Routes` key uses the same pattern if a custom rate is needed.
 Without an override, the configured fallback rate applies. Explicitly disabled
 rate limits and configured exemptions are respected.
 
@@ -245,7 +253,7 @@ browser endpoints.
 | `RateLimit(handler)` | Configured limiter using the router's route pattern. |
 | `RateLimitWithPattern(pattern)(handler)` | Configured limiter with an explicit, validated pattern for custom routers. |
 | `Mount(mux)` | Registers enabled built-in auth routes and their middleware. |
-| `Handler(pattern)` | Looks up an enabled built-in wrapped handler; custom routers must populate its path parameters. |
+| `Handler(pattern)` | Looks up an enabled built-in wrapped handler, named by a `routes` constant such as `routes.Login` or by its pattern; custom routers must populate its path parameters. |
 | `SetSessionCookies(w, r, result)` | Issues credentials and session-bound CSRF protection for a result that issued a session. |
 | `ClearSessionCookies(w, r)` | Clears browser credentials and issues anonymous CSRF protection; revoke the session first. |
 | `RotateCSRFToken(w, r)` | Replaces request CSRF protection; credential cookie helpers already rotate it. |
@@ -308,7 +316,7 @@ independent admin client; the ordinary application uses the app context.
 | Missing/invalid double-submit token or denied Origin/Referer | 403 CSRF error; the business handler does not run. |
 | Valid identity without the requested authorization | The inner authorization wrapper's error, usually 403. |
 | Rate budget exhausted | 429 with `Retry-After`. |
-| Request outside the declared route | JSON 404 `not_found` before rate accounting; the first one per wrapper logs an error naming both patterns. |
+| Request outside the declared route | JSON 404 `route_not_found` before rate accounting; the first one per wrapper logs an error naming both patterns. |
 
 Verification, sign-in and logout retain their built-in route policies. Do not
 wrap `Auth.Mount` routes in `Protect`: authentication and verification endpoints

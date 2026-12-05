@@ -13,8 +13,8 @@ checkout no longer includes the examples folder. Use this page and
 [Integration](./guides/integration.mdx) to set up the current library.
 
 Optional application roles require the fresh canonical schema and explicit
-initialization before signups. Use `seed-admin --app-permissions` to create the
-first protected administrator, then configure `WithAppPermissions`. `New`
+initialization before signups. Configure `WithAppPermissions`, then create the
+first protected administrator with `SeedAdmin` from your application. `New`
 synchronizes every built-in and registered declaration automatically. See the
 [setup and permission guide](./guides/app-permissions.mdx#bootstrap).
 
@@ -76,7 +76,7 @@ tool too.
 
 From this source checkout, use `go run ./cmd/goauth` with the same arguments.
 For an installed binary, install an **exact release matching the library**, for
-example `go install github.com/nazimdjebloun/go-auth/cmd/goauth@v0.5.6`, and put
+example `go install github.com/nazimdjebloun/go-auth/cmd/goauth@v0.5.7`, and put
 `$GOBIN` or `$GOPATH/bin` on `PATH`. A `go install` version suffix selects that
 release independently of the application's module. Avoid `@latest` for
 migration deployment: it can run a different schema catalog from your binary.
@@ -89,7 +89,7 @@ migration deployment: it can run a different schema catalog from your binary.
 | `migrate adopt --baseline 1` | Validates the supported untracked schema and records adoption without creation SQL. |
 | `migrate repair --id N` | Verifies the specified incomplete step before recording completion; executes no migration SQL. |
 | `generate` | Exports `auth.schema.sql`, `reference.md`, and published migrations. Requires `--driver`; `--out` is a directory, default `goauth`. |
-| `seed-admin` | Creates the first administrator. See [Admin → Creating the first admin](./guides/admin.mdx#creating-the-first-admin). |
+| `permissions catalog` | Prints go-auth's built-in permissions as JSON. Your application's own permissions are not included. |
 
 Each command takes `--help`. [Migrations](./migrations.mdx) covers deployment,
 adoption, recovery and the Go API. Keep auth migration ownership separate from
@@ -129,10 +129,11 @@ Pass option functions to `NewConfig(opts ...Option)`. The table maps each option
 | `WithEmail` | The built-in SMTP mailer |
 | `WithTemplates` | Custom email templates |
 | `WithPasswordHashing` | Password algorithm (including Argon2id), bcrypt cost, optional versioned pepper keys, concurrency and shared work limiter |
-| `WithRateLimit` and its narrower variants | Per-route rate limiting |
+| `WithRateLimit` | Per-route rate limiting |
+| `WithProxy` | Trusted proxies that supply the client IP |
 | `WithProvider` | Register an OAuth provider |
 | `WithLogger` | Structured logging |
-| `WithAudit` / `WithAuditSink` | Audit logging |
+| `WithAudit` | Audit logging |
 
 ## Database setup
 

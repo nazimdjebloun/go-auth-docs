@@ -150,11 +150,13 @@ cfg, err := goauth.NewConfig(
 
     // Keep a persistent secret of at least 32 random bytes.
     // CSRF, OAuth, and email-code keys are derived from it.
-    goauth.WithSecret(os.Getenv("AUTH_SECRET")),
+    // To rotate it, set Previous to the old secret while sign-ins drain.
+    goauth.WithSecret(goauth.Secret{Current: os.Getenv("AUTH_SECRET")}),
 
+    // BaseURL's origin is allowed automatically; AllowedOrigins
+    // lists only additional frontends.
     goauth.WithBrowser(goauth.BrowserConfig{
         APIURL: "https://api.myapp.com",
-        AllowedOrigins: []string{"https://myapp.com"},
     }),
 
     goauth.WithMailer(myMailer), // your configured port.Mailer
@@ -244,31 +246,31 @@ if err != nil {
             <Tab>
               <DynamicCodeBlock lang="go" code={`goauth.WithBrowser(goauth.BrowserConfig{
     APIURL: "https://api.myapp.com",
-    AllowedOrigins: []string{
-        "https://myapp.com",
-        "https://admin.myapp.com",
-    },
+    // AppConfig.BaseURL (https://myapp.com) is already allowed;
+    // list only the other frontends.
+    AllowedOrigins: []string{"https://admin.myapp.com"},
     Cookies: goauth.CookieConfig{
         Name:               "goauth_session",
         RefreshName:        "goauth_refresh",
         ChallengeName:      "_2fa_challenge",
+        CSRFName:           "_csrf",
         AdminName:          "goauth_admin_session",
         AdminRefreshName:   "goauth_admin_refresh",
         AdminChallengeName: "_goauth_admin_2fa_challenge",
+        AdminCSRFName:      "_goauth_admin_csrf",
         Domain:             "", // host-only
-        Path:               "/",
         SameSite:           http.SameSiteLaxMode,
-        Secure:             goauth.SecureAlways(),
     },
 }),
 
 // The admin client sends X-GoAuth-Session: admin on every request;
 // the app omits it. Both call one API directly with independent logins.
-// Cookie fields can retain their defaults.
+// Cookie fields can retain their defaults, and every cookie uses Path /.
 //
-// HTTP development: use EnvironmentDev and an HTTP APIURL with Lax
-// cookies. Secure left unset derives false for that development API.
-// SameSite=None always requires Secure, including in development.`} />
+// Cookies are Secure, except with an http:// APIURL in EnvironmentDev.
+// Lax and Strict cookies need the frontend and API on one site;
+// NewConfig rejects a cross-site origin unless SameSite is None,
+// and SameSite=None always requires Secure, including in development.`} />
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`// Option 1: Connection string (library manages the pool)
@@ -300,8 +302,8 @@ goauth.WithApp(goauth.AppConfig{
 // Optional Redis cache: pass your own go-redis v9 client
 // (standalone, Sentinel, or Cluster). You own opening and
 // closing it. SQL stays the authority — snapshot misses and
-// failures fall back to SQL, and rate-limit backend errors
-// keep their existing fail-closed 429 behavior.
+// failures fall back to SQL, and rate limits fail closed with
+// 503 rate_limit_unavailable when Redis is unreachable.
 // goauth.WithRedis(goauth.RedisConfig{
 //     Client: redisClient,
 //     // Sessions, Tokens, RateLimits, TwoFactorNotifications:
@@ -320,16 +322,13 @@ goauth.WithApp(goauth.AppConfig{
         RequireSpecial:   false,
     },
 
-    AllowHTTPURLs: goauth.RequireHTTPSEmailLinks(),
-
     // Optional self-service email replacement (default off; needs a
     // mailer and migration revision 4). Each WithSecurity call replaces
     // the whole group, so include every field in one call.
     AllowEmailChange: true,
 
-    // Rotating WithSecret? Set SecretRotatedAt once, in UTC, to when the
-    // new secret became active. Zero leaves code-expiry classification
-    // disabled. It records rotation only; it rotates no key.
+    // Email links are BaseURL plus a path. Outside EnvironmentDev an
+    // http:// BaseURL is rejected unless InsecureEmailLinks is set.
 }),
 
 // Lengths count Unicode code points. Explicit rule flags are literal.
@@ -342,13 +341,14 @@ goauth.WithApp(goauth.AppConfig{
 // replacements from response headers. All auth/CSRF cookies are HttpOnly.
 //
 // Fixed-window rate limiter, keyed on the matched route pattern plus
-// the client IP. The in-memory store is built for you and is bounded —
-// pass WithRateLimitStore for a shared one (Redis) across instances.
-goauth.WithRateLimit(ratelimit.Config{
-    Enabled: true,
-    Default: ratelimit.Rate{
-        Requests: 60,
-        Window:   time.Minute,
+// the client IP, on by default. Routes merge over the built-in per-route
+// limits, and zero fields keep their defaults. The in-memory store is
+// built for you and is bounded — set Store for a shared one across
+// instances. WithProxy sets which proxies may supply the client IP.
+goauth.WithRateLimit(goauth.RateLimitConfig{
+    Default: ratelimit.Rate{Requests: 60, Window: time.Minute},
+    Routes: map[string]ratelimit.Rate{
+        routes.Login: {Requests: 5, Window: time.Minute},
     },
 }),
 
@@ -360,7 +360,7 @@ goauth.WithRateLimit(ratelimit.Config{
             </Tab>
             <Tab>
               <DynamicCodeBlock lang="go" code={`goauth.WithOrganizations(goauth.OrganizationConfig{
-    Enable:         true,
+    Enabled:        true,
     MaxOrgsPerUser: 10,
     InviteTTL:      7 * 24 * time.Hour,
 }),
